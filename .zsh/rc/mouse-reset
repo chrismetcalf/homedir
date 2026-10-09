@@ -1,0 +1,52 @@
+# mouse-reset — turn mouse reporting off before every prompt.
+#
+# A full-screen program asks the terminal to report mouse events and is
+# supposed to ask it to stop on the way out. One that dies without cleaning up
+# -- SIGKILL, a crashed renderer, a closed pane -- leaves reporting on, and
+# then every twitch of the pointer is delivered to whatever came back, which is
+# the shell. The reports arrive as text on the command line:
+#
+#     35;238;231M35;233;231M35;232;231M...
+#
+# which is `ESC[<35;x;yM` with readline having eaten the `ESC[<`. The 35 is the
+# button byte, 32 (motion) + 3 (no button held). zsh-syntax-highlighting paints
+# the lot red as an unknown command, which is the only part of it that helps.
+#
+# Disabling unconditionally is cheap and idempotent: these sequences are a
+# no-op in a terminal that already has the modes off, which is nearly every
+# prompt. The alternative -- asking the terminal what state it is in with
+# DECRQM (`ESC[?1003$p`) -- costs a round trip and a timed read on every single
+# prompt, to save about forty bytes. Not worth it.
+#
+# Safe inside tmux. These go to tmux as the PANE's request, and tmux tracks
+# mouse state per pane (`#{mouse_any_flag}`); the server's own `mouse on` --
+# pane select, resize, scroll -- is a separate setting and is untouched.
+# No `(( $+commands[...] ))` guard, unlike most fragments here: those exist
+# because their binary is installed per host, and this depends on nothing but
+# zsh itself.
+#
+# 1000 normal tracking, 1002 button-event (motion while held), 1003 any-event
+# (motion always) -- these three are what GENERATE the reports. 1006 SGR, 1015
+# urxvt, 1016 SGR-pixels are encodings: harmless alone, but a stuck 1016 hands
+# pixel coordinates to the next app that enables tracking without naming an
+# encoding, which expects cells. Cleared too, so the next program starts from
+# the default rather than from whatever the one that crashed had set.
+#
+# One string, so it is one write rather than six.
+_mouse_reset_seq=$'\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[?1015l\e[?1016l'
+
+_mouse_reset() {
+	# The tty test lives INSIDE the hook, deliberately. p10k's instant prompt
+	# replaces stdout while `.zsh/rc/*` are being sourced, so `[[ -t 1 ]]` is
+	# FALSE at source time and true by the time a prompt runs -- the same trap
+	# that swallowed tmarchy-splash until its call moved above the
+	# instant-prompt block. Testing out here would install the hook never.
+	[[ -t 1 ]] && print -rn -- "$_mouse_reset_seq"
+}
+
+# add-zsh-hook, NOT `precmd() { ... }`. .zsh/rc/shellfishrc defines a bare
+# precmd function for its OSC 7 cwd reporting; a second bare definition
+# silently replaces the first, and which one survives depends on the order the
+# fragments happen to be sourced in. The hook array holds both.
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd _mouse_reset
