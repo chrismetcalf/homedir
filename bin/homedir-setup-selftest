@@ -31,8 +31,8 @@ echo "homedir-setup-selftest"
 # the one host that matters here.
 #
 # Sabotage: move `gitfix` after `tmux-plugins` in STEPS -- this fails.
-order=$("$BIN" --list 2>/dev/null | /bin/sed -n 's/^ *[0-9]*\. //p' | tr '\n' ' ')
-pos() { printf '%s' "$order" | tr ' ' '\n' | /bin/grep -nx "$1" | /bin/cut -d: -f1; }
+order=$("$BIN" --list 2>/dev/null | sed -n 's/^ *[0-9]*\. //p' | tr '\n' ' ')
+pos() { printf '%s' "$order" | tr ' ' '\n' | grep -nx "$1" | cut -d: -f1; }
 p_sub=$(pos submodules); p_fix=$(pos gitfix); p_tmux=$(pos tmux-plugins)
 p_cl=$(pos claude-plugins); p_theme=$(pos theme-sync); p_herdr=$(pos herdr-config)
 if [ -n "$p_sub" ] && [ -n "$p_fix" ] && [ "$p_sub" -lt "$p_fix" ]; then
@@ -59,7 +59,7 @@ done
 missing=""
 for s in $order; do
     fn="step_$(printf '%s' "$s" | tr '-' '_')"
-    /bin/grep -q "^$fn()" "$BIN" || missing="$missing $s"
+    grep -q "^$fn()" "$BIN" || missing="$missing $s"
 done
 if [ -z "$missing" ]; then
     ok "every listed step has a function"
@@ -93,7 +93,7 @@ fi
 # A dry run must not run the doctor either: the doctor reports on the host as it
 # IS, which is not what a plan is about, and it is slow.
 # Sabotage: drop the `[ "$DRY" -eq 0 ] &&` from the doctor call -- this fails.
-if "$BIN" --dry-run 2>&1 | /bin/grep -q "homedir-doctor"; then
+if "$BIN" --dry-run 2>&1 | grep -q "homedir-doctor"; then
     fail "--dry-run ran the doctor"
 else
     ok "--dry-run does not run the doctor"
@@ -108,7 +108,7 @@ fi
 #
 # Sabotage: add `node .../setup.js install --claude` to step_scout_hooks -- the
 # grep catches it.
-if /bin/grep -qE "setup\.js.*install|settings\.json\"? *>|writeSettings" "$BIN"; then
+if grep -qE "setup\.js.*install|settings\.json\"? *>|writeSettings" "$BIN"; then
     fail "homedir-setup appears to write settings.json or run scout's installer"
 else
     ok "the hooks step contains no installer call and no settings write"
@@ -140,13 +140,13 @@ else
 { "hooks": { "Stop": [ { "matcher": "", "hooks": [ { "type": "command",
   "command": "[ -e '/home/someone/.homedir/.tmux/plugins/tmux-scout/scripts/hooks/claude.js' ] || exit 0; node x" } ] } ] } }
 JSON
-    out=$(env CLAUDE_CONFIG_DIR="$TMP" "$BIN" --dry-run 2>&1 | /bin/grep -c 'ABSOLUTE' || true)
+    out=$(env CLAUDE_CONFIG_DIR="$TMP" "$BIN" --dry-run 2>&1 | grep -c 'ABSOLUTE' || true)
     if [ "${out:-0}" -ge 1 ]; then
         ok "an absolute hook path is reported"
     else
         fail "an absolute hook path went unreported"
     fi
-    out=$(env CLAUDE_CONFIG_DIR="$HOME/.claude" "$BIN" --dry-run 2>&1 | /bin/grep -c 'ABSOLUTE' || true)
+    out=$(env CLAUDE_CONFIG_DIR="$HOME/.claude" "$BIN" --dry-run 2>&1 | grep -c 'ABSOLUTE' || true)
     if [ "${out:-0}" -eq 0 ]; then
         ok "a \$HOME-relative hook path is not reported"
     else
@@ -290,8 +290,8 @@ hsabotage h5 "$H5" '/^step_herdr_config()/,/^}/ s|if \[ "$DRY" -eq 1 \]; then|if
 mkdir -p "$TMP/lonely/bin"
 cp "$BIN" "$TMP/lonely/bin/homedir-setup"
 out=$(cd "$TMP" && env HOME="$TMP/fakehome" "$TMP/lonely/bin/homedir-setup" 2>&1); rc=$?
-lines=$(printf '%s' "$out" | /bin/grep -cE '^  [a-z-]+ +(ok|ran|FAILED|skipped|note|MISSING)' || true)
-fails=$(printf '%s' "$out" | /bin/grep -cE 'FAILED' || true)
+lines=$(printf '%s' "$out" | grep -cE '^  [a-z-]+ +(ok|ran|FAILED|skipped|note|MISSING)' || true)
+fails=$(printf '%s' "$out" | grep -cE 'FAILED' || true)
 if [ "$fails" -ge 2 ] && [ "$lines" -ge 5 ]; then
     ok "a broken checkout still reports every step ($lines lines, $fails failures)"
 else

@@ -55,7 +55,7 @@ for arg in "$@"; do
         --dry-run|-n) DRY=1 ;;
         --list|-l) LIST=1 ;;
         -h|--help)
-            /bin/sed -n '2,40p' "$0" | /bin/sed 's/^# \{0,1\}//'
+            sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) printf 'homedir-setup: unknown option %s\n' "$arg" >&2; exit 2 ;;
     esac
@@ -89,7 +89,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 step_submodules() {
     local n
     # An uninitialised submodule has a leading `-` in `git submodule status`.
-    n=$(git -C "$ROOT" submodule status 2>/dev/null | /bin/grep -c '^-' || true)
+    n=$(git -C "$ROOT" submodule status 2>/dev/null | grep -c '^-' || true)
     if [ "${n:-0}" -eq 0 ]; then ok submodules "all populated"; return; fi
     if [ "$DRY" -eq 1 ]; then plan submodules "initialise $n submodule(s)"; return; fi
     if git -C "$ROOT" submodule update --init --recursive >/dev/null 2>&1; then
@@ -117,7 +117,7 @@ step_cli_tools() {
     # --list reports installed vs available; anything it marks missing is what a
     # bare invocation would fetch. Counting first is what makes this quiet when
     # there is nothing to do.
-    missing=$("$ROOT/bin/homedir-install" --list 2>/dev/null | /bin/grep -ci 'missing' || true)
+    missing=$("$ROOT/bin/homedir-install" --list 2>/dev/null | grep -ci 'missing' || true)
     if [ "${missing:-0}" -eq 0 ]; then ok cli-tools "nothing missing"; return; fi
     if [ "$DRY" -eq 1 ]; then plan cli-tools "install $missing tool(s)"; return; fi
     if "$ROOT/bin/homedir-install" >/dev/null 2>&1; then did cli-tools "installed $missing"
@@ -317,9 +317,9 @@ step_scout_hooks() {
         unreadable|'') skip scout-hooks "settings.json unreadable"; return ;;
     esac
     local n gaps absolute
-    n=$(printf '%s' "$report" | /bin/cut -d' ' -f1)
-    gaps=$(printf '%s' "$report" | /bin/cut -d' ' -f2)
-    absolute=$(printf '%s' "$report" | /bin/cut -d' ' -f3)
+    n=$(printf '%s' "$report" | cut -d' ' -f1)
+    gaps=$(printf '%s' "$report" | cut -d' ' -f2)
+    absolute=$(printf '%s' "$report" | cut -d' ' -f3)
     [ "$gaps" = "-" ] && gaps=""
 
     if [ "${absolute:-0}" -gt 0 ]; then
