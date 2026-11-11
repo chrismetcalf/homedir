@@ -71,17 +71,27 @@ test('the picker is inverse-frequency, not uniform', () => {
 // --- the banner -------------------------------------------------------------
 
 // The font is the SAME FILE the login splash reads, so the two never spell the
-// host differently. Sabotage: point FONT_FILE at a path that does not exist --
-// the glyph count drops to zero and this fails.
+// host differently. The counts are asserted EQUAL rather than both hardcoded,
+// which is the invariant that actually matters -- two parsers reading one file
+// and seeing the same glyphs -- and a hardcoded pair can drift apart silently,
+// as the pane-titles and sidebar counts in CLAUDE.md both did.
+//
+// Three sabotages fail this: point FONT_FILE at a path that does not exist
+// (node sees 0, the splash still sees its own count); restore loadFont's
+// `if (i !== 1)` key test, which skips every glyph outside the BMP so node
+// reads one fewer than bash; or break the splash's own parse.
 test('the shared font loads, and it is the splash’s font', () => {
   const glyphs = demo.loadFont(demo.FONT_FILE)
-  assert.strictEqual(glyphs.size, 38)
+  assert.ok(glyphs.size >= 38, `only ${glyphs.size} glyphs loaded`)
   assert.ok(demo.FONT_FILE.includes(path.join('tmarchy', 'lib', 'font-3x5.txt')),
     `font should come from the shared file, got ${demo.FONT_FILE}`)
   // And the splash agrees it is well-formed, which is the structural check.
   const splash = path.join(__dirname, '..', '..', 'bin', 'tmarchy-splash')
   const out = execFileSync(splash, ['--selfcheck'], { encoding: 'utf8' })
-  assert.match(out, /38 glyphs/)
+  const m = out.match(/font ok: (\d+) glyphs/)
+  assert.ok(m, `splash --selfcheck said: ${out}`)
+  assert.strictEqual(glyphs.size, Number(m[1]),
+    'node and bash disagree about how many glyphs the shared font has')
 })
 
 // Cells are twice as tall as they are wide, so the horizontal scale is doubled
@@ -188,4 +198,50 @@ test('the sequence animates and hands over', () => {
     sigs.add(grid.flat().filter(Boolean).join('').length)
   }
   assert.ok(sigs.size > 20, `only ${sigs.size} distinct frames in 1400 -- it is not animating`)
+})
+
+// --- the banner's robot -----------------------------------------------------
+
+// The override is per-host text (tmarchy/lib/banner.js), and on this host it
+// leads with a robot. A robot CANNOT be a literal emoji here: pixels() draws
+// only what the font has and SILENTLY SKIPS everything else, so a 🤖 that is
+// not a glyph does not render as a box -- it vanishes, with nothing to say why.
+// And an emoji is two terminal columns against a renderer that addresses a
+// one-character grid. So the emoji is itself a font key, drawn in the same
+// pixels as the letters.
+const robotFont = demo.loadFont(demo.FONT_FILE)
+
+// Two sabotages, either of which fails this: remove the 🤖 line from
+// tmarchy/lib/font-3x5.txt, or restore loadFont's `if (i !== 1)` key test,
+// which skips any glyph outside the BMP because a surrogate pair puts the
+// colon at index 2.
+test('the robot is a glyph the font actually has', () => {
+  const art = demo.pixels('🤖', robotFont)
+  assert.ok(art.cells.length > 0, 'the robot contributed no pixels')
+  assert.strictEqual(art.width, 5)
+  assert.strictEqual(art.height, 5)
+})
+
+// The whole point of putting it in the font rather than beside the banner: it
+// scales with the letters and the row stays level. Sabotage: give the glyph
+// four rows instead of five and this fails, where the test above still passes.
+test('the robot is the same height as the letters', () => {
+  const alone = demo.pixels('otto', robotFont)
+  const withRobot = demo.pixels('🤖otto', robotFont)
+  assert.strictEqual(withRobot.height, alone.height)
+  // ...and it is actually IN there rather than skipped: one glyph plus a pixel
+  // of letter spacing. Sabotage: key the font line on something else, so the
+  // lookup misses and pixels() silently skips it -- the widths then match and
+  // this fails.
+  assert.strictEqual(withRobot.width, alone.width + 5 + 1)
+})
+
+// renderable() is what lets banner.js refuse a word that would draw nothing at
+// all. Sabotage: have it return true unconditionally and the second assertion
+// fails; return false unconditionally and the first two fail.
+test('renderable knows what the font can draw', () => {
+  assert.strictEqual(demo.renderable('otto'), true)
+  assert.strictEqual(demo.renderable('🤖OTTO'), true)
+  assert.strictEqual(demo.renderable('æø'), false)
+  assert.strictEqual(demo.renderable(''), false)
 })

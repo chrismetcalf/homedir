@@ -410,18 +410,38 @@ else
     # Demo suppresses the telemetry panel and draws a block banner, so the two
     # are distinguishable from a capture without needing to read any internals.
     if command -v tmux >/dev/null 2>&1; then
+        # SAMPLED over a window and reduced with max, not one snapshot at a
+        # fixed five seconds. The demo picks a RANDOM effect, and several of
+        # them legitimately have frames with no solid block in them at all --
+        # `pour`, `scattered` and `decrypt` build the word up from nothing, and
+        # `blackhole` and `crumble` take it away again -- so a single capture
+        # reports block:0 perhaps one run in ten, with the saver working
+        # perfectly. Measured while adding the banner check below: six
+        # consecutive trials gave 3, 5, 5, 5, 19 and 19, and the suite had just
+        # reported 0 on the run before them.
+        #
+        # max is right for BOTH readings rather than a convenience: the demo
+        # suppresses the telemetry panel, so its panel count stays 0 across
+        # every sample, while geo's reaches 1 as soon as the panel is drawn.
+        # Same reasoning as the poll_for in bin/tmux-gen-selftest -- a timing
+        # margin tuned on an idle box is the classic load-sensitive flake.
         mode_draws() { # $1 = mode -> "block:N panel:M"
             m set "$1" >/dev/null
             local sock="tmarchy-mode-$$-$RANDOM"
             tmux -L "$sock" new-session -d -s t -x 120 -y 34 \
-                "env XDG_STATE_HOME=$MSTATE HOME=$TMPDIR_SELF $ROOT/bin/tmarchy-saver; sleep 20" 2>/dev/null
-            sleep 5
-            local cap
-            cap=$(tmux -L "$sock" capture-pane -p -t t 2>/dev/null)
+                "env XDG_STATE_HOME=$MSTATE HOME=$TMPDIR_SELF $ROOT/bin/tmarchy-saver; sleep 30" 2>/dev/null
+            local i=0 cap b p bmax=0 pmax=0
+            while [ "$i" -lt 32 ]; do
+                sleep 0.25
+                i=$((i + 1))
+                cap=$(tmux -L "$sock" capture-pane -p -t t 2>/dev/null)
+                b=$(printf '%s' "$cap" | grep -c '██' || true)
+                p=$(printf '%s' "$cap" | grep -c ' SYS ' || true)
+                [ "$b" -gt "$bmax" ] && bmax=$b
+                [ "$p" -gt "$pmax" ] && pmax=$p
+            done
             tmux -L "$sock" kill-server 2>/dev/null
-            printf 'block:%s panel:%s' \
-                "$(printf '%s' "$cap" | grep -c '██' || true)" \
-                "$(printf '%s' "$cap" | grep -c ' SYS ' || true)"
+            printf 'block:%s panel:%s' "$bmax" "$pmax"
         }
         d=$(mode_draws demo)
         g=$(mode_draws geo)
@@ -482,6 +502,51 @@ else
         ok "kiosk still quits on q ($quit frames)"
     else
         fail "kiosk did not quit on q ($quit frames vs $stray for a stray key)"
+    fi
+fi
+
+echo "banner override"
+
+# Proves the resolved banner actually REACHES the renderer, which nothing in
+# tmarchy/test/ can: those cover resolveBanner and the font glyph, and both pass
+# happily while `word: data.banner` in bin/tmarchy-saver is reverted to
+# data.host. This is the only check that fails on that revert.
+#
+# The discriminator is two words of EQUAL PIXEL WIDTH. The robot glyph and `m`
+# are both 5 pixels wide, so layout() picks the same scale for `🤖OTTO` and
+# `mOTTO`, and the only difference on screen is the glyph: the robot's head
+# rows are 5 contiguous lit pixels where `m` never exceeds 2.
+#
+# Comparing against the HOSTNAME instead is wrong, and was the first version of
+# this check: a longer word gets a SMALLER scale, so the robot banner can draw a
+# narrower run than a short word and the comparison inverts. script(1) hands out
+# an 80-column pty whatever this terminal is, which is exactly where that bites
+# -- measured, 🤖OTTO lands at scale 2 and a bare OTTO at scale 4.
+#
+# And if the override were ignored altogether, both runs would be the hostname
+# and come out EQUAL -- so this one assertion pins the plumbing and the glyph at
+# the same time. XDG_STATE_HOME is sandboxed so the real per-host banner file is
+# neither read nor written.
+widest_block() { # $1 = TMARCHY_BANNER value
+    local raw="$TMPDIR_SELF/banner.raw"
+    rm -f "$raw"
+    pty_run "$raw" "env -u TMUX -u TMUX_PANE HOME=$TMPDIR_SELF \
+        XDG_STATE_HOME=$TMPDIR_SELF/state TMARCHY_BANNER='$1' \
+        TMARCHY_DEMO_EFFECT=colorshift timeout 6 $ROOT/bin/tmarchy-saver demo --kiosk" \
+        >/dev/null 2>&1
+    sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$raw" | grep -ao '█\{1,\}' \
+        | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }'
+}
+
+if ! command -v script >/dev/null; then
+    echo "  skip script(1) not installed; the banner check needs a pty"
+else
+    robot=$(widest_block '🤖OTTO')
+    plain=$(widest_block 'mOTTO')
+    if [ "$robot" -gt 0 ] && [ "$plain" -gt 0 ] && [ "$robot" -gt "$plain" ]; then
+        ok "the banner override reaches the screen (robot run ${robot} cols vs ${plain} for the same width in letters)"
+    else
+        fail "the banner override did not reach the screen (robot ${robot} cols vs ${plain}; equal means the override was ignored, 0 means nothing drew)"
     fi
 fi
 

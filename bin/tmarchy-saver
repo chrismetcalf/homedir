@@ -89,6 +89,17 @@ try { geo = require(path.join(__dirname, 'tmarchy-geo.js')) } catch { /* rain st
 // tmarchy-demo.js for what is taken from it and what is not).
 let demo = null
 try { demo = require(path.join(__dirname, 'tmarchy-demo.js')) } catch { /* geo and rain still work */ }
+// The word the demo draws. Resolved ONCE at startup, exactly as MODE is: it is
+// a per-host preference, not live data, and reading it on the 2s data tick
+// would be a file read per tick for a value that changes when you edit it and
+// restart. demo.renderable is passed as the gate so an override the font
+// cannot draw falls back to the hostname rather than blanking the banner --
+// demo is an optional require here, so the gate may legitimately be absent.
+let BANNER = os.hostname().split('.')[0]
+try {
+  const { resolveBanner } = require(path.join(__dirname, '..', 'tmarchy', 'lib', 'banner'))
+  BANNER = resolveBanner({ renderable: demo ? demo.renderable : null })
+} catch { /* the hostname is the floor, and it is already set */ }
 let panel = null
 try { panel = require(path.join(__dirname, 'tmarchy-panel.js')) } catch { /* panel is optional */ }
 let ping = null
@@ -392,6 +403,11 @@ function readData() {
     load: os.loadavg()[0].toFixed(2),
     claude: readClaude(),
     host: os.hostname().split('.')[0],
+    // Deliberately SEPARATE from host, not an override of it: host is also
+    // drawn by tmarchy-panel.js as the telemetry header, and relabelling the
+    // machine there would put a name that is not this box's next to this box's
+    // real numbers. The banner is a display word; host is a fact.
+    banner: BANNER,
     up: Math.floor(os.uptime() / 3600),
   }
 }
@@ -827,7 +843,7 @@ function main() {
     // the whole point of a demo is that it is the thing you are looking at.
     if (MODE === 'demo' && demo) {
       demo.render({ grid, rows, cols, frame: aframe, theme, fg, dim, mix,
-        word: data.host || os.hostname().split('.')[0] })
+        word: data.banner || data.host || os.hostname().split('.')[0] })
     }
 
     // --- solid geometry ---------------------------------------------------

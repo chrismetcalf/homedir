@@ -41,8 +41,16 @@ function loadFont(file) {
   for (const line of text.split('\n')) {
     if (!line || line.startsWith('#')) continue
     const i = line.indexOf(':')
-    if (i !== 1) continue                       // one-character keys only
-    glyphs.set(line.slice(0, 1), line.slice(i + 1).split('/'))
+    if (i < 1) continue
+    // One-CODE-POINT keys, not one UTF-16 unit. `i !== 1` with a slice(0, 1)
+    // was the same latent bug tmarchy-panel.js's row() had: a glyph outside
+    // the BMP is a surrogate PAIR, so the colon sits at index 2 and the line
+    // was silently skipped -- which is how the banner's 🤖 came to be absent
+    // from a font file that plainly contained it. The bash loader in
+    // bin/tmarchy-splash got this right by accident of counting characters.
+    const key = line.slice(0, i)
+    if ([...key].length !== 1) continue
+    glyphs.set(key, line.slice(i + 1).split('/'))
   }
   return glyphs
 }
@@ -664,7 +672,17 @@ function render({ grid, rows, cols, frame, theme, fg, dim, mix, word }) {
   return box.h
 }
 
+// What the font can draw, for tmarchy/lib/banner.js. A word with no glyph at
+// all would reach render() and hit `if (!box) return 0`, which is a BLANK
+// screensaver with nothing on screen to say why -- so the banner resolver asks
+// this first and falls back to the hostname. It reuses the one lazily cached
+// font rather than loading a second copy.
+function renderable(word) {
+  if (!glyphs) glyphs = loadFont(process.env.TMARCHY_FONT || FONT_FILE)
+  return pixels(String(word || ''), glyphs).cells.length > 0
+}
+
 module.exports = {
   render, createEffectPicker, EFFECT_NAMES, EFFECTS,
-  pixels, layout, loadFont, hash01, makeRamp, FONT_FILE,
+  pixels, layout, loadFont, renderable, hash01, makeRamp, FONT_FILE,
 }

@@ -47,3 +47,19 @@ z:###/..#/.#./#../###
 9:###/#.#/###/..#/##.
 -:.../.../###/.../...
 .:.../.../.../.../.#.
+#
+# The emoji is the KEY, so a banner override of `🤖OTTO` draws a robot in the
+# same pixels as the letters and scales with them. It has to be a glyph rather
+# than a literal character beside the banner for two reasons: the renderer
+# addresses a ONE-CHARACTER grid and an emoji is two columns wide, and
+# pixels() silently skips anything it has no glyph for -- so a literal 🤖
+# would simply vanish rather than draw as a box.
+#
+# Both parsers take it: node's `for (const ch of word)` iterates code points,
+# and the bash loader's `[ ${#_ch} -eq 1 ]` counts it as one character under a
+# UTF-8 LC_CTYPE. Under a C ctype that test counts 4 BYTES and skips the line,
+# which costs the robot and nothing else -- bin/tmarchy-splash draws the real
+# hostname, which has no robot in it. Verified both ways.
+#
+# Rows: antenna, head, two eyes, chin, grille.
+🤖:..#../#####/#.#.#/#####/.#.#.
