@@ -487,10 +487,12 @@ assert_eq "and keeps exactly those three targets" "%2 %3 @2" \
 assert_eq "session rows drop out of a state filter" "0" \
     "$(filter_by_state "$out" wait | cut -f3 | grep -c '\[sess\]')"
 assert_eq "a filter nothing matches yields nothing" "0" "$(filter_by_state "$out" done | grep -c .)"
-assert_eq "state_of_row reads field 4" "wait" \
-    "$(state_of_row "$(printf '%s\n' "$out" | awk -F'\t' '$2=="win" && $3 ~ /otto-relay/')")"
-assert_eq "an unset state reads as empty, not as the key" "" \
-    "$(state_of_row "$(printf '%s\n' "$out" | awk -F'\t' '$2=="win" && $3 ~ /main:1 homedir/')")"
+# state_of_row assigns _ret rather than printing, so a $(…) per row is not on
+# the hot path. The tests read _ret for the same reason the callers do.
+state_of_row "$(printf '%s\n' "$out" | awk -F'\t' '$2=="win" && $3 ~ /otto-relay/')"
+assert_eq "state_of_row reads field 4" "wait" "$_ret"
+state_of_row "$(printf '%s\n' "$out" | awk -F'\t' '$2=="win" && $3 ~ /main:1 homedir/')"
+assert_eq "an unset state reads as empty, not as the key" "" "$_ret"
 
 echo "counts and header"
 assert_eq "counts_line tallies the rows given it" "wait=3 busy=0 done=0 total=8" "$(counts_line "$out")"
@@ -552,6 +554,85 @@ assert_contains "the esc binding reaches this script through the environment" \
     'esc:transform(\"\$TMUX_GOTO_SELF\" --esc)' "$(grep 'esc:transform' "$DIR/tmux-goto")"
 assert_eq "the header advertises the clear only while filtered" "1 0" \
     "$(header_line "$out" wait | grep -c 'esc clear') $(header_line "$out" all | grep -c 'esc clear')"
+
+echo "waiting rows rank above frecency"
+
+# A dedicated fixture, not the shared one: these assertions are about ORDER,
+# and the shared fixture has a single waiting window, so it cannot say whether
+# two waits still rank against each other. Every window here holds one pane,
+# so every row is a merged [win/pane] row carrying a `win:` key -- which is
+# what lets the frecency file below address them.
+RSESS=$'main\t4'
+RWINS=$'@1\tmain\t1\thot\t\n@2\tmain\t2\task-a\twait\n@3\tmain\t3\task-b\twait\n@4\tmain\t4\tcold\t'
+RPANES=$'%1\tmain\t1\thot\tzsh\tzsh\n%2\tmain\t2\task-a\tnode\t✳ a\n%3\tmain\t3\task-b\tnode\t✳ b\n%4\tmain\t4\tcold\tzsh\tzsh'
+
+# Scores chosen from the live distribution on this host (median 6, p75 15,
+# p90 33, max 2600): `hot` is given the top score the real file carries, so
+# "a waiting row outranks it" is the real comparison rather than a toy one.
+# ask-a is ABSENT -- a brand-new window, score 0, which is the whole bug.
+RFREC="$(mktemp)"
+RNOW=$(date +%s)
+{
+    printf 'win:main:hot\t26\t%s\n'  "$RNOW"
+    printf 'win:main:cold\t5\t%s\n'  "$RNOW"
+    printf 'win:main:ask-b\t1\t%s\n' "$RNOW"
+} > "$RFREC"
+
+rrows=$(rows_from_lists "$RSESS" "$RWINS" "$RPANES")
+rsorted=$(frecency_sort "$rrows" "$RFREC" frecency_key_goto)
+targets() { printf '%s\n' "$1" | cut -f1 | grep '^@' | tr '\n' ' ' | sed 's/ $//'; }
+
+# The bug, pinned: frecency alone buries the new waiting window last.
+assert_eq "frecency alone sinks the new waiting window" "@1 @4 @3 @2" \
+    "$(targets "$rsorted")"
+
+rpromoted=$(promote_waiting "$rsorted")
+# THE assertion. A window nobody has ever picked, scoring 0, must outrank the
+# 2600 the hottest real window on this host scores.
+assert_eq "a waiting window outranks the hottest non-waiting one" "@3 @2 @1 @4" \
+    "$(targets "$rpromoted")"
+state_of_row "$(printf '%s\n' "$rpromoted" | head -1)"
+assert_eq "the top row is a waiting one" "wait" "$_ret"
+# Within the waiting block the ranking is still frecency: ask-b has one pick,
+# ask-a none. A partition that sorted waits by anything else would show here.
+assert_eq "frecency still orders two waiting windows" "@3 @2" \
+    "$(targets "$(printf '%s\n' "$rpromoted" | head -2)")"
+# And the non-waiting tail keeps its own frecency order rather than being
+# reshuffled by the partition.
+assert_eq "the non-waiting tail keeps its frecency order" "@1 @4" \
+    "$(targets "$(printf '%s\n' "$rpromoted" | tail -n +3)")"
+assert_eq "promotion neither drops nor duplicates a row" \
+    "$(printf '%s\n' "$rsorted" | grep -c .)" "$(printf '%s\n' "$rpromoted" | grep -c .)"
+
+# The regression guard. With nothing waiting, the order must be BYTE-identical
+# to what this picker does today -- the one assertion that fails if promotion
+# ever reorders rows it has no opinion about.
+RWINS_CALM=$'@1\tmain\t1\thot\t\n@2\tmain\t2\task-a\t\n@3\tmain\t3\task-b\tidle\n@4\tmain\t4\tcold\t'
+csorted=$(frecency_sort "$(rows_from_lists "$RSESS" "$RWINS_CALM" "$RPANES")" "$RFREC" frecency_key_goto)
+assert_eq "with nothing waiting the order is unchanged" "$csorted" "$(promote_waiting "$csorted")"
+
+# Enter-is-alt-tab survives, which is the contract this picker is built around.
+# promote_and_filter pins by WINDOW ID, not by score, so the pin still wins
+# row 1 and the waiting rows land behind it.
+rpin=$(promote_and_filter "$rpromoted" "" "" "" "@1")
+assert_eq "the alt-tab pin still takes row 1 with a wait present" "@1" \
+    "$(printf '%s\n' "$rpin" | head -1 | cut -f1)"
+assert_eq "and the waiting rows land directly behind it" "@1 @3 @2 @4" \
+    "$(targets "$rpin")"
+# A waiting window that is ALSO the previously-active one is pinned once and
+# skipped in the tail -- the duplicate this composition could produce.
+rpin2=$(promote_and_filter "$rpromoted" "" "" "" "@3")
+assert_eq "a waiting previously-active window appears exactly once" "1" \
+    "$(printf '%s\n' "$rpin2" | cut -f1 | grep -c '^@3$')"
+assert_eq "and it is row 1" "@3" "$(printf '%s\n' "$rpin2" | head -1 | cut -f1)"
+
+# The WIRING, asserted structurally. Every assertion above passes happily
+# while collect_rows is reverted to ranking the sorted rows directly -- the
+# same trap the screensaver's banner hit, where the whole node suite stayed
+# green against a saver that ignored the override. collect_rows calls tmux, so
+# a fixture cannot reach it; the grep can.
+assert_contains "collect_rows routes the sorted rows through promote_waiting" \
+    'promote_and_filter "$(promote_waiting "$sorted")"' "$(grep -F 'promote_and_filter "$(promote_waiting' "$DIR/tmux-goto")"
 
 echo "sabotage proofs"
 sabotage() {
@@ -679,5 +760,41 @@ sabotage "$DIR/tmux-goto" "esc aborts even with a filter on" \
     "s#printf 'reload(%s all).*#printf abort#" chk_esc_clears
 sabotage "$DIR/tmux-goto" "an unknown state reads as filtered, so esc never exits" \
     's#${s:-all}#${s:-wait}#' chk_esc_aborts_unfiltered
+
+
+chk_wait_leads() {
+    ( export TMUX_GOTO_LIB=1; . "$1" 2>/dev/null || exit 1
+      o=$(frecency_sort "$(rows_from_lists "$RSESS" "$RWINS" "$RPANES")" "$RFREC" frecency_key_goto)
+      [ "$(promote_waiting "$o" | cut -f1 | grep '^@' | tr '\n' ' ' | sed 's/ $//')" = "@3 @2 @1 @4" ] )
+}
+chk_tail_order() {
+    ( export TMUX_GOTO_LIB=1; . "$1" 2>/dev/null || exit 1
+      o=$(frecency_sort "$(rows_from_lists "$RSESS" "$RWINS" "$RPANES")" "$RFREC" frecency_key_goto)
+      [ "$(promote_waiting "$o" | cut -f1 | grep '^@' | tail -n +3 | tr '\n' ' ' | sed 's/ $//')" = "@1 @4" ] )
+}
+chk_no_loss() {
+    ( export TMUX_GOTO_LIB=1; . "$1" 2>/dev/null || exit 1
+      o=$(frecency_sort "$(rows_from_lists "$RSESS" "$RWINS" "$RPANES")" "$RFREC" frecency_key_goto)
+      [ "$(promote_waiting "$o" | grep -c .)" = "$(printf '%s\n' "$o" | grep -c .)" ] )
+}
+chk_wired() {
+    grep -qF 'promote_and_filter "$(promote_waiting "$sorted")"' "$1"
+}
+
+# A red row sinking back to the bottom is the whole bug, and it is SILENT:
+# the picker still works, the row is still there, still tinted, just last.
+sabotage "$DIR/tmux-goto" "waiting rows are never promoted" \
+    's#if \[ "$_ret" = wait \]; then#if [ "$_ret" = nosuchstate ]; then#' chk_wait_leads
+# The partition must not reshuffle what it has no opinion about.
+sabotage "$DIR/tmux-goto" "the non-waiting tail is reversed" \
+    "s#tail+=\"\\\$row\"\\\$'\\\\n'#tail=\"\\\$row\"\\\$'\\\\n'\"\\\$tail\"#" chk_tail_order
+# Printing only the promoted half loses every other row -- a picker that shows
+# you nothing but the waiting agents while claiming to list everywhere.
+sabotage "$DIR/tmux-goto" "the non-waiting tail is dropped entirely" \
+    's#^    printf .%s. "$tail"$#    :#' chk_no_loss
+# And the wiring, which every fixture assertion above survives without.
+sabotage "$DIR/tmux-goto" "collect_rows skips the promotion" \
+    's#promote_and_filter "$(promote_waiting "$sorted")"#promote_and_filter "$sorted"#' chk_wired
+rm -f "$RFREC"
 
 exit "$FAILED"

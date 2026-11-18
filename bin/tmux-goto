@@ -328,12 +328,19 @@ rows_from_lists() {
 }
 # Field 4 of each row, read positionally. Pure: it takes the rows rather than
 # asking tmux, so the filter is testable from fixtures with no server.
+#
+# ASSIGNS _ret rather than printing, the same convention bin/tmux-window-sidebar
+# uses for age_str/trunc_left/color_for and for the same measured reason: a
+# $(state_of_row …) is a fork PER ROW. Measured here, 0.7ms a row -- 5ms on this
+# host's 7 rows but 47ms at 61, and paid three times per keypress, since
+# --rows, --header and --counts each rebuild the whole list. Three callers read
+# it on every row, so the printing form put the cost on the hot path.
 state_of_row() {
     local rest="${1:-}"
     rest=${rest#*$'\t'}      # kind \t display \t state \t key
     rest=${rest#*$'\t'}      # display \t state \t key
     rest=${rest#*$'\t'}      # state \t key
-    printf '%s' "${rest%%$'\t'*}"
+    _ret="${rest%%$'\t'*}"
 }
 
 filter_by_state() {
@@ -341,7 +348,8 @@ filter_by_state() {
     if [ "$want" = all ]; then printf '%s' "$rows"; return 0; fi
     while IFS= read -r row; do
         [ -n "$row" ] || continue
-        [ "$(state_of_row "$row")" = "$want" ] && printf '%s\n' "$row"
+        state_of_row "$row"
+        [ "$_ret" = "$want" ] && printf '%s\n' "$row"
     done <<< "$rows"
     return 0
 }
@@ -355,7 +363,8 @@ count_states() {
     while IFS= read -r row; do
         [ -n "$row" ] || continue
         CS_TOTAL=$((CS_TOTAL + 1))
-        case "$(state_of_row "$row")" in
+        state_of_row "$row"
+        case "$_ret" in
             wait)   CS_WAIT=$((CS_WAIT + 1)) ;;
             busy)   CS_BUSY=$((CS_BUSY + 1)) ;;
             "done") CS_DONE=$((CS_DONE + 1)) ;;
@@ -393,6 +402,48 @@ header_line() {
 frecency_key_goto() {
     local row="${1:-}"
     printf '%s' "${row##*$'\t'}"
+}
+
+# A waiting agent ranks above everything frecency ranked, because frecency
+# cannot rank the case that matters: an agent asks its question in a window
+# that is often BRAND NEW, so it has no history, scores 0, and sorts dead last
+# -- the red row furthest from the top. Measured on this host's own file, the
+# scores are median 6, p75 15, p90 33 and a long thin head (2600 for the
+# window used 26 times this hour), against 0 for a window never picked.
+#
+# A TIER, deliberately, not a bonus added to the score. A bonus needs a number
+# calibrated against that head, and the head grows without bound -- one window
+# here is already at 88 picks, which at the one-hour weight is 8800, past any
+# constant worth writing down today. It would not fail loudly either: a red row
+# would simply start sinking again, months later, with nothing on screen to say
+# why. A tier has no number to drift.
+#
+# Only `wait`. `busy` asks nothing of you and `done` is not urgent, and tiering
+# all three would reshuffle the list every tick as agents change state, which
+# makes the order feel unstable for no gain.
+#
+# STABLE within each tier, which is what keeps this composable with the sort
+# above it: the waiting rows keep their frecency order relative to each other,
+# and so does the tail. Partitioning is all this does.
+#
+# Reads the state through state_of_row rather than walking to field 4 itself,
+# so "where the state lives" has one definition -- the duplication this repo
+# has already paid for once with sessionState. That function assigns _ret, so
+# this costs no fork per row.
+#
+# Pure: it takes the rows, so the whole ordering is testable from fixtures.
+promote_waiting() {
+    local rows="${1:-}" row tail=""
+    while IFS= read -r row; do
+        [ -n "$row" ] || continue
+        state_of_row "$row"
+        if [ "$_ret" = wait ]; then
+            printf '%s\n' "$row"
+        else
+            tail+="$row"$'\n'
+        fi
+    done <<< "$rows"
+    printf '%s' "$tail"
 }
 
 # Put the previously-active window first and drop the places you already are,
@@ -441,7 +492,12 @@ collect_rows() {
     last_win=$(tmux list-windows -F '#{window_id}'$'\t''#{window_last_flag}' 2>/dev/null \
         | awk -F'\t' '$2 == 1 { print $1; exit }')
 
-    promote_and_filter "$sorted" "$cur_win" "$cur_pane" "$cur_sess" "$last_win"
+    # promote_waiting first, THEN the pin: promote_and_filter extracts the
+    # previously-active row by window id rather than by position or score, so
+    # the alt-tab pin still takes row 1 and the waiting rows land behind it.
+    # A waiting window that is also the previously-active one is pinned once
+    # and skipped in the tail, so the two promotions cannot double a row.
+    promote_and_filter "$(promote_waiting "$sorted")" "$cur_win" "$cur_pane" "$cur_sess" "$last_win"
 }
 
 _collect_rows_raw() {
