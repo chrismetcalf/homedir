@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Suite for bin/tmux-wedge-snapshot.
+#
+# The subject is a DETECTOR, so the suite has to produce a server that genuinely
+# does not answer. Two ways were tried and one does not work, which is worth
+# recording: a synchronous `run-shell 'sleep 20'` does NOT wedge a modern tmux
+# server -- measured, the server stayed responsive throughout and only the
+# issuing client blocked. SIGSTOP does, instantly and reversibly, and the
+# detector does not care why a server is silent. Everything here runs on a
+# throwaway socket with every tmux call diverted through TMUX_WEDGE_TMUX.
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TOOL=${TMUX_WEDGE_TOOL:-$ROOT/bin/tmux-wedge-snapshot}
+TMUX_BIN=${TMUX_BIN:-/usr/bin/tmux}
+SOCK="wedgesnap-selftest-$$"
+TMPD=$(mktemp -d)
+FAIL=0
+SRV=""
+
+ok()   { printf '  ok   %s\n' "$1"; }
+fail() { printf '  FAIL %s\n' "$1"; FAIL=$((FAIL + 1)); }
+
+cleanup() {
+    # SIGCONT FIRST and unconditionally. A suite that dies between the STOP and
+    # the CONT would leave a stopped tmux server behind, and a stopped server
+    # cannot be asked to kill itself.
+    [ -n "$SRV" ] && kill -CONT "$SRV" 2>/dev/null
+    "$TMUX_BIN" -L "$SOCK" kill-server 2>/dev/null
+    rm -rf "$TMPD"
+}
+trap cleanup EXIT
+
+export TMUX_WEDGE_TMUX="$TMUX_BIN"
+export TMUX_WEDGE_DIR="$TMPD/snaps"
+export TMUX_WEDGE_PROBE_TIMEOUT=3
+
+snaps() { ls -1 "$TMUX_WEDGE_DIR"/*.txt 2>/dev/null | wc -l | tr -d ' '; }
+
+# The subject's whole promise is that it does not hang next to a wedged server,
+# so the suite must not hang either when that promise is broken. Every
+# invocation is bounded here and a tool that overruns reports as a FAIL.
+TOOL_BUDGET=${TOOL_BUDGET:-40}
+run_tool() { timeout -k 2 "$TOOL_BUDGET" "$TOOL" "$@"; }
+
+printf 'no server\n'
+# Nothing running is NOT a wedge, and saying so is the point: the operator is
+# deciding whether to hunt for a blocked write or just start tmux.
+OUT=$(run_tool --socket "$SOCK"); RC=$?
+case "$RC:$OUT" in
+    0:*"no tmux server"*) ok "a socket with no server exits 0 and says so" ;;
+    *) fail "no server gave exit $RC / '$OUT'" ;;
+esac
+[ "$(snaps)" = "0" ] && ok "and writes no snapshot" || fail "wrote $(snaps) snapshot(s) for a socket with no server"
+
+printf 'responsive server\n'
+"$TMUX_BIN" -L "$SOCK" -f /dev/null new-session -d -s probe || { fail "could not create the scratch session"; exit 1; }
+SRV=$("$TMUX_BIN" -L "$SOCK" display-message -p '#{pid}')
+OUT=$(run_tool --socket "$SOCK"); RC=$?
+case "$RC:$OUT" in
+    0:*responded*) ok "a responsive server exits 0" ;;
+    *) fail "responsive server gave exit $RC / '$OUT'" ;;
+esac
+[ "$(snaps)" = "0" ] && ok "and still writes nothing" || fail "wrote a snapshot for a responsive server"
+
+OUT=$(run_tool --socket "$SOCK" --force); RC=$?
+if [ "$RC" -eq 0 ] && [ "$(snaps)" = "1" ]; then
+    ok "--force captures a baseline from a healthy server, still exit 0"
+else
+    fail "--force gave exit $RC with $(snaps) snapshot(s)"
+fi
+# A snapshot that does not name the server is a file full of headings. This is
+# the assertion that the capture has CONTENT, not just that it ran.
+BASE=$(ls -1t "$TMUX_WEDGE_DIR"/*.txt | head -1)
+# SCOPED TO THE SECTION on purpose. Grepping the whole file for the pid passes
+# with the process capture removed outright -- `ps -u` lists the server anyway
+# and list-clients prints its pid -- so the loose version was satisfied by the
+# very sections it was not testing. Sabotage-proved: blanking $SERVERS now fails
+# here and nowhere else.
+section() { awk -v h="$1" '$0 == h {g=1; next} /^--- /{g=0} g' "$2"; }
+if section '--- server process(es) ---' "$BASE" | grep -q "$SRV"; then
+    ok "the server section names the server pid ($SRV)"
+else
+    fail "the server section does not name pid $SRV -- the process capture found nothing"
+fi
+grep -q 'WCHAN' "$BASE" \
+    && ok "and records wchan, which is the field that says where it is parked" \
+    || fail "no wchan column in the snapshot"
+
+printf 'wedged server\n'
+kill -STOP "$SRV" || { fail "could not stop the server"; exit 1; }
+# Prove the wedge is real before testing the detector against it, or a detector
+# that always reports "wedged" would pass this section.
+if timeout 3 "$TMUX_BIN" -L "$SOCK" list-sessions >/dev/null 2>&1; then
+    fail "setup: the server still answers after SIGSTOP, every check below would be vacuous"
+else
+    ok "setup: the stopped server genuinely does not answer"
+fi
+
+T0=$(date +%s)
+OUT=$(run_tool --socket "$SOCK"); RC=$?
+EL=$(( $(date +%s) - T0 ))
+[ "$RC" -eq 1 ] && ok "a wedged server exits 1" || fail "wedged server gave exit $RC, wanted 1"
+case "$OUT" in
+    *"did NOT answer"*) ok "and says the server did not answer" ;;
+    *) fail "wedged server reported '$OUT'" ;;
+esac
+[ "$(snaps)" = "2" ] && ok "and writes a snapshot" || fail "$(snaps) snapshot(s) after the wedge, wanted 2"
+
+# THE TOOL MUST NOT HANG NEXT TO THE THING IT IS DIAGNOSING. Every tmux call it
+# makes is bounded, and this is what proves the bound is actually there: with the
+# timeout removed it waits on the stopped server for ever, and a diagnostic that
+# wedges reads as a second fault.
+if [ "$EL" -lt 25 ]; then
+    ok "and returns in ${EL}s rather than blocking on the stopped server"
+else
+    fail "the tool took ${EL}s against a stopped server -- an unbounded tmux call"
+fi
+
+SNAP=$(ls -1t "$TMUX_WEDGE_DIR"/*.txt | head -1)
+grep -q 'exit 124' "$SNAP" \
+    && ok "the snapshot records the probe timing out, not merely failing" \
+    || fail "the snapshot does not show the probe timeout (exit 124)"
+grep -qE '^forced +0' "$SNAP" \
+    && ok "and marks itself as a real wedge rather than a forced baseline" \
+    || fail "the snapshot does not distinguish a wedge from --force"
+
+kill -CONT "$SRV"; SRV_STOPPED=""
+sleep 1
+timeout 3 "$TMUX_BIN" -L "$SOCK" list-sessions >/dev/null 2>&1 \
+    && ok "the server recovers on SIGCONT, so the suite leaves nothing stopped" \
+    || fail "the server did not recover after SIGCONT"
+
+printf 'housekeeping\n'
+OUT=$(run_tool --socket "$SOCK" --force --quiet); RC=$?
+if [ "$RC" -eq 0 ] && [ -f "$OUT" ]; then
+    ok "--quiet prints just the path"
+else
+    fail "--quiet gave exit $RC / '$OUT'"
+fi
+run_tool --bogus >/dev/null 2>&1; [ $? -eq 2 ] \
+    && ok "an unknown argument exits 2" \
+    || fail "an unknown argument did not exit 2"
+
+# Pruning: the newest KEEP survive. Without it this writes into a state dir
+# nothing else sweeps, and a fault you fixed last month is still on disk.
+for i in $(seq 1 24); do : > "$TMUX_WEDGE_DIR/2000010$((i % 2))-00000$i-$i.txt"; done
+run_tool --socket "$SOCK" --force --quiet >/dev/null
+N=$(snaps)
+if [ "$N" -le 20 ]; then
+    ok "snapshots are pruned to the newest 20 (now $N)"
+else
+    fail "$N snapshots kept, pruning is not running"
+fi
+
+printf '\n'
+if [ "$FAIL" -eq 0 ]; then echo "all passed"; else echo "$FAIL failed"; fi
+exit $((FAIL > 0))

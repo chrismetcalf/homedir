@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# Capture the state of a tmux server that has stopped answering.
+#
+# WHY THIS EXISTS. On 2026-11-17 this host's tmux server stopped answering every
+# command for ~15 minutes: `show -g` and `list-sessions` timed out, three of
+# Otto's relay `send-keys` clients had been blocked nine minutes, and the whole
+# thing cleared on its own when a 58-hour ssh session went away. The cause was
+# never established, because by the time anyone looked the evidence was a `ps`
+# snapshot and the processes that mattered were gone minutes later. Two
+# hypotheses were plausible and ONE WAS WRONG -- the screensaver saturating a
+# dead client's pty, which a scratch-server probe later refuted: tmux buffers
+# client writes in userspace and stays responsive with an undrained client.
+#
+# So this is deliberately a RECORDER, not a diagnosis. It knows nothing about
+# what causes a wedge; it captures what a wedge looks like from outside, which is
+# the thing that was missing. Everything it records is readable without root and
+# belongs to this user.
+#
+# IT MUST NEVER HANG ITSELF, which is the whole discipline here: every tmux call
+# goes through `timeout`, and nothing waits on a pipe the server is on the other
+# end of. A diagnostic that wedges next to the thing it is diagnosing is worse
+# than none, because it reads as a second fault.
+set -uo pipefail
+
+# Diverted by the selftest, read at CALL time -- the bin/tmux-gen lesson, where
+# resolving a binary at source time had the suite billing real queries. Here the
+# stake is smaller but the habit is the same.
+tmux_bin() { echo "${TMUX_WEDGE_TMUX:-tmux}"; }
+
+PROBE_TIMEOUT=${TMUX_WEDGE_PROBE_TIMEOUT:-5}
+OUTF=$(mktemp "${TMPDIR:-/tmp}/tmux-wedge.XXXXXX")
+trap 'rm -f "$OUTF"' EXIT
+STATE_DIR=${TMUX_WEDGE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tmarchy/wedge}
+KEEP=20
+SOCKET=""
+FORCE=0
+QUIET=0
+
+usage() {
+    cat <<USAGE
+usage: tmux-wedge-snapshot [--socket NAME] [--force] [--quiet]
+
+Probes the tmux server and, if it does not answer within ${PROBE_TIMEOUT}s,
+writes a snapshot of what the server and its clients were doing.
+
+  --socket NAME   use this tmux socket (-L NAME) instead of the default
+  --force         write a snapshot even when the server answers
+  --quiet         print the snapshot path and nothing else
+
+Exit 0 when the server answered, 1 when it did not (snapshot written),
+2 on a usage error. Snapshots live in
+  $STATE_DIR
+and the newest $KEEP are kept.
+USAGE
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --socket) SOCKET=${2:-}; [ -n "$SOCKET" ] || { usage >&2; exit 2; }; shift 2 ;;
+        --force)  FORCE=1; shift ;;
+        --quiet)  QUIET=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) printf 'tmux-wedge-snapshot: unknown argument %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+# One tmux call, bounded, and the output NEVER read through a pipe.
+#
+# `X=$(timeout 3 tmux list-sessions)` looks bounded and is not: measured against
+# a deliberately stopped server, the substitution hung for the full 20s of an
+# outer timeout while `timeout` itself reported 124 on schedule. timeout reports
+# and gives up; it does not guarantee the child died, and a surviving tmux client
+# still holds the write end of the substitution's pipe, which is what command
+# substitution waits on. So the result goes to a FILE and the file is read after
+# the child is gone -- no pipe, nothing to hold open. `-k` then follows the
+# SIGTERM with a SIGKILL so the client actually goes, and stdin is closed so a
+# client that wants a terminal cannot sit waiting for one.
+#
+# This is the whole discipline of this script in one function: a diagnostic that
+# wedges beside the thing it is diagnosing reads as a second fault.
+t() {
+    local rc
+    if [ -n "$SOCKET" ]; then
+        timeout -k 1 "$PROBE_TIMEOUT" "$(tmux_bin)" -L "$SOCKET" "$@" </dev/null >"$OUTF" 2>&1
+    else
+        timeout -k 1 "$PROBE_TIMEOUT" "$(tmux_bin)" "$@" </dev/null >"$OUTF" 2>&1
+    fi
+    rc=$?
+    cat "$OUTF"
+    return $rc
+}
+
+# ---- the probe ------------------------------------------------------------
+# list-sessions rather than a format query: it is the cheapest command that
+# still needs the server to take its lock and answer, so it fails exactly when
+# everything else does.
+PROBE_START=$(date +%s)
+PROBE_OUT=$(t list-sessions); PROBE_RC=$?
+PROBE_EL=$(( $(date +%s) - PROBE_START ))
+
+if [ "$PROBE_RC" -eq 0 ] && [ "$FORCE" -eq 0 ]; then
+    [ "$QUIET" -eq 1 ] || printf 'tmux responded in %ss -- no snapshot written\n' "$PROBE_EL"
+    exit 0
+fi
+
+# A server that is not running at all is not a wedge. Saying so matters: the
+# operator reading this is deciding whether to go looking for a blocked write or
+# to just start tmux.
+case "$PROBE_OUT" in
+    *"no server running"*|*"No such file or directory"*)
+        if [ "$FORCE" -eq 0 ]; then
+            [ "$QUIET" -eq 1 ] || printf 'no tmux server is running -- nothing to snapshot\n'
+            exit 0
+        fi ;;
+esac
+
+# ---- where it goes --------------------------------------------------------
+mkdir -p "$STATE_DIR" || { printf 'tmux-wedge-snapshot: cannot create %s\n' "$STATE_DIR" >&2; exit 2; }
+SNAP="$STATE_DIR/$(date +%Y%m%d-%H%M%S)-$$.txt"
+
+# ---- the server's own processes -------------------------------------------
+# `comm` for the server is the string "tmux: server" while its ARGS are the
+# command line that first started it ("tmux new-session -A -s main"), so a grep
+# for 'tmux: server' over args finds nothing. That cost a round during the
+# incident; pgrep on the comm is the form that works.
+SERVERS=$(pgrep -u "$(id -u)" -x 'tmux: server' 2>/dev/null)
+[ -n "$SERVERS" ] || SERVERS=$(pgrep -u "$(id -u)" -f '^tmux: server' 2>/dev/null)
+
+{
+    printf '=== tmux wedge snapshot ===\n'
+    printf 'when            %s\n' "$(date -Is)"
+    printf 'host            %s\n' "$(hostname -s 2>/dev/null || echo '?')"
+    printf 'socket          %s\n' "${SOCKET:-<default>}"
+    printf 'probe           list-sessions -> exit %s after %ss (timeout %ss)\n' "$PROBE_RC" "$PROBE_EL" "$PROBE_TIMEOUT"
+    printf 'probe output    %s\n' "$(printf '%s' "$PROBE_OUT" | head -3 | tr '\n' '|')"
+    printf 'forced          %s\n' "$FORCE"
+
+    printf '\n--- server process(es) ---\n'
+    if [ -n "$SERVERS" ]; then
+        # wchan is the one field that says WHERE in the kernel it is parked.
+        # etimes rather than etime: seconds are comparable, 2-03:14:15 is not.
+        # shellcheck disable=SC2086
+        ps -o pid,ppid,etimes,stat,wchan:24,rss,args -p $(echo "$SERVERS" | tr '\n' ',' | sed 's/,$//') 2>&1
+    else
+        printf '(none found by pgrep)\n'
+    fi
+
+    printf '\n--- every tmux process, clients included ---\n'
+    # This is the section that mattered most: during the incident it is what
+    # showed three send-keys clients blocked ~9 minutes in unix_wait_for_peer,
+    # i.e. waiting on the server rather than causing anything. A client parked
+    # there is a VICTIM, which is the distinction a snapshot has to preserve.
+    ps -u "$(id -u)" -o pid,ppid,etimes,stat,wchan:24,args 2>/dev/null \
+        | awk 'NR==1 || $6 ~ /(^|\/)tmux(:|$)/' || printf '(ps failed)\n'
+
+    printf '\n--- children of the server ---\n'
+    for s in $SERVERS; do
+        printf '# parent %s\n' "$s"
+        ps --ppid "$s" -o pid,etimes,stat,wchan:24,tty,args 2>&1 | head -40
+    done
+
+    printf '\n--- ttys the server holds ---\n'
+    # A client the server cannot write to shows up here as a /dev/pts that no
+    # live ssh session owns any more. Readlink over /proc/<pid>/fd needs no root
+    # for our own processes.
+    for s in $SERVERS; do
+        printf '# server %s\n' "$s"
+        for f in /proc/"$s"/fd/*; do
+            [ -e "$f" ] || continue
+            d=$(readlink "$f" 2>/dev/null) || continue
+            case "$d" in /dev/pts/*) printf '  fd %-4s %s\n' "${f##*/}" "$d" ;; esac
+        done 2>/dev/null
+    done
+
+    printf '\n--- processes on each pts, and who owns the session ---\n'
+    # The incident's 58-hour client hung off an sshd-session whose far end was
+    # gone. Pairing ttys with their sshd/login processes is what makes that
+    # visible rather than inferred.
+    ps -u "$(id -u)" -o pid,ppid,etimes,stat,tty,args 2>/dev/null \
+        | awk 'NR==1 || $5 ~ /^pts/' | head -60
+
+    printf '\n--- lock-command / screensaver ---\n'
+    # A lock-command that has not exited keeps its client locked, and a locked
+    # client ignores detach-client. So "how long has the saver been up" is a
+    # direct read on whether a client can be recovered.
+    ps -u "$(id -u)" -o pid,ppid,etimes,stat,wchan:24,args 2>/dev/null \
+        | awk 'NR==1 || /[t]marchy-saver/' || true
+
+    printf '\n--- kernel stack of the server (needs root; expected to fail) ---\n'
+    for s in $SERVERS; do
+        printf '# server %s\n' "$s"
+        cat /proc/"$s"/stack 2>&1 | head -20
+    done
+
+    printf '\n--- socket directory ---\n'
+    ls -la "/tmp/tmux-$(id -u)" 2>&1 | head -40
+
+    printf '\n--- if the server answers partially ---\n'
+    printf '# list-clients\n%s\n' "$(t list-clients -F '#{client_tty} #{client_name} #{client_session} #{client_activity} #{client_flags}')"
+    printf '# server pid per tmux\n%s\n' "$(t display-message -p '#{pid}')"
+} > "$SNAP" 2>&1
+
+# Keep the newest few. Old snapshots of a fault you already fixed are noise, and
+# this writes into a state dir that nothing else prunes.
+# shellcheck disable=SC2012
+ls -1t "$STATE_DIR"/*.txt 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r old; do rm -f "$old"; done
+
+if [ "$QUIET" -eq 1 ]; then
+    printf '%s\n' "$SNAP"
+else
+    if [ "$PROBE_RC" -eq 0 ]; then
+        printf 'tmux responded in %ss; snapshot written anyway (--force)\n  %s\n' "$PROBE_EL" "$SNAP"
+    else
+        printf 'tmux did NOT answer within %ss -- snapshot written\n  %s\n' "$PROBE_TIMEOUT" "$SNAP"
+    fi
+fi
+[ "$PROBE_RC" -eq 0 ] && exit 0
+exit 1

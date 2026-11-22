@@ -550,5 +550,118 @@ else
     fi
 fi
 
+# ---------------------------------------------------------------------------
+# A STALLED CLIENT MUST NOT HANG THE SAVER
+#
+# `lock-command` runs per client with that client's own tty as stdout, so the
+# saver's reader is the far end of an ssh connection. When that connection
+# stalls the pty buffer fills and nobody drains it -- and Node makes POSIX TTY
+# writes BLOCKING, so process.stdout.write never returns. Measured: a write into
+# an undrained pty is still in write(2) minutes later. The saver then stops dead
+# and, because lock-command has not exited, the client stays locked and ignores
+# detach-client. One of these was found holding a client for 58 hours.
+#
+# Both checks need a REAL pty that the harness controls the draining of, which
+# script(1) cannot give (it always drains). Hence pty.fork, as the rate
+# measurement above already does.
+# ---------------------------------------------------------------------------
+if ! command -v python3 >/dev/null 2>&1; then
+    printf '  skip stalled-client handling (no python3)\n'
+else
+cat > "$TMPDIR_SELF/stall.py" <<'PYEOF'
+import os, pty, fcntl, termios, struct, select, time, signal, sys
+# Drain briefly so the saver is definitely up, then never again.
+saver, budget = sys.argv[1], float(sys.argv[2])
+pid, fd = pty.fork()
+if pid == 0:
+    env = dict(os.environ); env.pop('TMUX', None); env.pop('TMUX_PANE', None)
+    env['XDG_STATE_HOME'] = '/nonexistent'
+    env['TMARCHY_SAVER_STALL_MS'] = os.environ.get('STALL_MS', '3000')
+    os.execve(saver, ['tmarchy-saver', 'geo', '--fps', '20'], env)
+# Big and fast, so the buffer fills in a moment rather than a minute.
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 50, 200, 0, 0))
+t0 = time.time()
+while time.time() - t0 < 1.0:
+    r, _, _ = select.select([fd], [], [], 0.1)
+    if r:
+        try: os.read(fd, 1 << 20)
+        except OSError: break
+t1 = time.time(); st = None
+while time.time() - t1 < budget:
+    p, x = os.waitpid(pid, os.WNOHANG)
+    if p == pid: st = x; break
+    time.sleep(0.1)
+if st is None:
+    print("HUNG")
+    try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+    except (ProcessLookupError, ChildProcessError): pass
+else:
+    print("EXITED %.1f %d" % (time.time() - t1, os.waitstatus_to_exitcode(st)))
+PYEOF
+
+cat > "$TMPDIR_SELF/repaint.py" <<'PYEOF'
+import os, pty, fcntl, termios, struct, select, time, signal, sys
+# A refused frame leaves the screen PARTIALLY painted, so keeping the diff
+# memory strands every cell it then skips -- silently, for the life of the
+# process. writeFrame emits the background escape on a FULL repaint only, which
+# makes it an exact marker for "the diff was thrown away".
+BG = b'\x1b[48;2;0;0;0m'
+saver = sys.argv[1]
+pid, fd = pty.fork()
+if pid == 0:
+    env = dict(os.environ); env.pop('TMUX', None); env.pop('TMUX_PANE', None)
+    env['XDG_STATE_HOME'] = '/nonexistent'
+    env['TMARCHY_SAVER_STALL_MS'] = '60000'   # long on purpose: we want a refusal, not an exit
+    os.execve(saver, ['tmarchy-saver', 'geo', '--fps', '20'], env)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 50, 200, 0, 0))
+def drain(secs):
+    got = b''; t = time.time()
+    while time.time() - t < secs:
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try: got += os.read(fd, 1 << 20)
+            except OSError: break
+    return got
+drain(2.0)          # the startup repaint is consumed here, not in the window below
+time.sleep(3.0)     # stop draining -> buffer fills -> frames refused
+after = drain(2.5)  # resume, and see whether a full repaint follows
+try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+except (ProcessLookupError, ChildProcessError): pass
+print("REPAINT" if BG in after else "NO-REPAINT")
+PYEOF
+
+    SV="$ROOT/bin/tmarchy-saver"
+
+    # The exit time must TRACK the budget. Without that this check passes against
+    # a saver that exits for any other reason -- a crash on the first frame reads
+    # exactly like a clean give-up from outside the process.
+    R1=$(STALL_MS=3000 python3 "$TMPDIR_SELF/stall.py" "$SV" 20)
+    R2=$(STALL_MS=9000 python3 "$TMPDIR_SELF/stall.py" "$SV" 30)
+    case "$R1" in
+        EXITED*) set -- $R1
+            if [ "$3" = "0" ]; then
+                ok "a stalled client makes the saver give up, cleanly (${2}s at a 3s budget)"
+            else
+                fail "the saver left on a stalled client with exit code $3, not 0 -- that is a crash, not a give-up"
+            fi ;;
+        *) fail "a stalled client HANGS the saver -- an unbounded blocking write to a tty nobody is draining" ;;
+    esac
+    case "$R1$R2" in
+        EXITED*EXITED*)
+            E1=$(echo "$R1" | cut -d' ' -f2); E2=$(echo "$R2" | cut -d' ' -f2)
+            if awk -v a="$E1" -v b="$E2" 'BEGIN{exit !(b > a + 2)}'; then
+                ok "and it gives up on the stall budget, not on something else (${E1}s at 3s, ${E2}s at 9s)"
+            else
+                fail "the exit time (${E1}s at a 3s budget, ${E2}s at 9s) does not track TMARCHY_SAVER_STALL_MS -- the saver is leaving for another reason and this check is vacuous"
+            fi ;;
+        *) fail "could not time the give-up twice ('$R1' / '$R2')" ;;
+    esac
+
+    case "$(python3 "$TMPDIR_SELF/repaint.py" "$SV")" in
+        REPAINT) ok "a refused frame throws the diff away, so the next one is a full repaint" ;;
+        *) fail "a refused frame kept its diff memory -- every cell the diff skips is now stale for the life of the process" ;;
+    esac
+fi
+
 if [ "$FAIL" -eq 0 ]; then echo "all passed"; else echo "$FAIL failed"; fi
 exit $((FAIL > 0))
