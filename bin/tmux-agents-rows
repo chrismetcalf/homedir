@@ -15,7 +15,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { execSync } = require('node:child_process')
-const { sessionState, paneIsPrompting, isStale } = require(path.join(__dirname, '..', 'tmarchy', 'lib', 'scout'))
+const { sessionState, paneIsPrompting, isStale, stateSince } = require(path.join(__dirname, '..', 'tmarchy', 'lib', 'scout'))
 
 function tmux(args) {
   try {
@@ -111,21 +111,11 @@ if (typeof doc !== 'object' || doc === null) {
   process.exit(3)
 }
 
-// Duration is measured from a DIFFERENT field per state. One clock would be
-// tidier and wrong: a busy agent updates constantly, so lastUpdated is ~0s for
-// exactly the rows where the number matters most.
-function since(s, state) {
-  // A row promoted to wait by the pane-content fallback below has no
-  // lastHookAt at all -- scout never saw a hook fire for it, that's the whole
-  // reason it needed the fallback. Falling back to lastUpdated (the session
-  // record is still being written while the pane sits on a dialog) gives it a
-  // real duration instead of ms=-1 -- which would render "--" and, worse, sort
-  // it dead last among waits, burying exactly the row Finding 3 exists to
-  // surface at the bottom of its own group.
-  if (state === 'wait') return s.lastHookAt || s.lastUpdated
-  if (state === 'busy') return s.turnStartedAt
-  return s.turnEndedAt || s.lastUpdated
-}
+// `since` now lives in tmarchy/lib/scout.js as stateSince, imported above: the
+// sidebar's AGENTS section needs the identical clock, and a second copy of it
+// here is exactly how sessionState came to exist twice and stay in sync by
+// luck. tmarchy/test/scout.test.js greps this file for a re-inlined one.
+const since = stateSince
 
 function human(ms) {
   if (!ms || ms < 0) return '—'

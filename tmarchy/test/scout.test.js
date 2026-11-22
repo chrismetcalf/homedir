@@ -17,6 +17,10 @@ process.on('exit', () => fs.rmSync(sockDir, { recursive: true, force: true }))
 
 const {
   paneIsPrompting, paneStates, windowStates, scoutStates, resetScoutStates, sessionState,
+  encodeAgentRows,
+  paneRows,
+  stateSince,
+  AGENT_RS,
 } = require('../lib/scout')
 
 test('detects a live approval dialog', () => {
@@ -321,4 +325,119 @@ test('a status line quoted in the transcript is not a live one', () => {
   ]
   assert.strictEqual(paneIsWorking(lines.join('\n')), false,
     'a quoted status line outside the window must not read as live')
+})
+
+
+// --- the sidebar's AGENTS rows ----------------------------------------------
+// Encoded here rather than in tmarchy-tick so these two properties are
+// reachable without a tmux server: the ORDER (which is what makes a trim to fit
+// safe) and the SANITISING (which keeps a window name from reaching a terminal
+// as an escape sequence).
+
+const A = (state, since, windowId) => ({ state, since, windowId, pane: '%9' })
+
+test('waiting agents lead, then longest in state first', () => {
+  const names = new Map([['@1', 'w-new'], ['@2', 'w-old'], ['@3', 'b-new'], ['@4', 'd']])
+  const out = encodeAgentRows([
+    A('done', 5000, '@4'),
+    A('busy', 9000, '@3'),
+    A('wait', 9500, '@1'),
+    A('wait', 1000, '@2'),
+  ], names).split(AGENT_RS)
+  assert.deepStrictEqual(out.map((r) => r.split(' ')[2]), ['w-old', 'w-new', 'b-new', 'd'],
+    'waits first, and within the waits the one waiting longest leads')
+})
+
+test('an unknown timestamp sorts last in its group, not first', () => {
+  const names = new Map([['@1', 'known'], ['@2', 'unknown']])
+  const out = encodeAgentRows([
+    A('wait', null, '@2'),
+    A('wait', 8000, '@1'),
+  ], names).split(AGENT_RS)
+  assert.deepStrictEqual(out.map((r) => r.split(' ')[2]), ['known', 'unknown'],
+    '"we do not know" must not outrank "has waited longest"')
+})
+
+test('the label is last, so a window name with spaces survives', () => {
+  const out = encodeAgentRows([A('busy', 7000, '@1')], new Map([['@1', 'my long name']]))
+  assert.strictEqual(out, 'busy 7 my long name')
+  // The consumer takes state and ts off the front and keeps the remainder, so
+  // the ONLY field allowed to contain a space is the last one.
+  assert.strictEqual(out.split(' ').slice(2).join(' '), 'my long name')
+})
+
+test('control bytes are stripped from the label', () => {
+  // A window name is not ours: it reaches a terminal verbatim, where an ESC
+  // would be executed rather than printed, and a stray 0x1f would forge a row
+  // boundary.
+  const out = encodeAgentRows([A('wait', 3000, '@1')],
+    new Map([['@1', 'a\x1bb\x1fc\x07d']]))
+  assert.strictEqual(out, 'wait 3 abcd')
+  assert.ok(!out.includes('\x1b'), 'no escape byte may survive')
+  assert.ok(out.indexOf(AGENT_RS) === -1, 'no forged row separator may survive')
+})
+
+test('a label that sanitises to nothing falls back to the pane id', () => {
+  const out = encodeAgentRows([A('idle', 2000, '@1')], new Map([['@1', '\x1b\x1b']]))
+  assert.strictEqual(out, 'idle 2 %9', 'an empty label would make the row unreadable')
+})
+
+test('the value is always one line', () => {
+  const out = encodeAgentRows([
+    A('wait', 3000, '@1'), A('busy', 4000, '@2'), A('done', 5000, '@3'),
+  ], new Map([['@1', 'a\nb'], ['@2', 'c'], ['@3', 'd']]))
+  assert.ok(!out.includes('\n'),
+    'a newline would put half a row where the next tmux field belongs')
+})
+
+test('no rows encodes to an empty value, not to a stray separator', () => {
+  assert.strictEqual(encodeAgentRows([], new Map()), '')
+  assert.strictEqual(encodeAgentRows(null, new Map()), '')
+})
+
+test('paneRows keeps panes separate where window states roll them up', () => {
+  // The whole reason the section is not just the WINDOWS list: one window, two
+  // agents, two different states. windowStates must answer "wait" for the tab;
+  // paneRows must answer with both panes.
+  const panesRaw = '@1 %1\n@1 %2\n'
+  const active = [
+    { tmuxPane: '%1', phase: 'running', turnStartedAt: 1000 },
+    { tmuxPane: '%2', phase: 'running', turnStartedAt: 2000 },
+  ]
+  const paneState = new Map([['%1', 'wait'], ['%2', 'busy']])
+  const rows = paneRows(panesRaw, paneState, active)
+  assert.strictEqual(rows.length, 2, 'two agent panes in one window are two rows')
+  assert.deepStrictEqual(rows.map((r) => r.windowId), ['@1', '@1'])
+})
+
+test('stateSince reads a different field per state', () => {
+  // One clock would be tidier and wrong: a busy agent updates constantly, so
+  // lastUpdated is ~0s for exactly the rows where the number matters most.
+  const s = { lastHookAt: 10, turnStartedAt: 20, turnEndedAt: 30, lastUpdated: 40 }
+  assert.strictEqual(stateSince(s, 'wait'), 10)
+  assert.strictEqual(stateSince(s, 'busy'), 20)
+  assert.strictEqual(stateSince(s, 'done'), 30)
+  assert.strictEqual(stateSince({ lastUpdated: 40 }, 'wait'), 40,
+    'a pane promoted by the content scrape has no hook time and must still get a duration')
+})
+
+// Structural, and it is the only thing that catches a re-fork: bin/tmux-agents-rows
+// had this clock inline and the sidebar now needs the identical one. Every
+// behavioural test above passes against a second, drifting copy.
+test('bin/tmux-agents-rows does not re-inline the state clock', () => {
+  const fs = require('node:fs')
+  const src = fs.readFileSync(require('node:path').join(__dirname, '..', '..', 'bin', 'tmux-agents-rows'), 'utf8')
+  assert.ok(!/function\s+since\s*\(/.test(src),
+    'the clock must come from scout.js, not be redefined here')
+  assert.ok(/stateSince/.test(src), 'and it must actually import it')
+})
+
+// Structural for the same reason as tmarchy/test/segments.test.js' option list:
+// the encoder can be perfect and the option never written, which looks exactly
+// like "no agents" on screen with nothing to explain it.
+test('tmarchy-tick actually writes @agents-rows', () => {
+  const fs = require('node:fs')
+  const src = fs.readFileSync(require('node:path').join(__dirname, '..', 'bin', 'tmarchy-tick'), 'utf8')
+  assert.ok(/'@agents-rows'/.test(src), 'the tick must push the option')
+  assert.ok(/encodeAgentRows\(/.test(src), 'and build it with the shared encoder')
 })

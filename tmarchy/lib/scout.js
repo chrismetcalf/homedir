@@ -70,6 +70,28 @@ function sessionState(s) {
 // livePanes may be null (no tmux, or the query failed), in which case there is
 // nothing to refute the flag with and it is believed, which is the old
 // behaviour and the right fallback.
+// Duration is measured from a DIFFERENT field per state. One clock would be
+// tidier and wrong: a busy agent updates constantly, so lastUpdated is ~0s for
+// exactly the rows where the number matters most.
+//
+// It lives HERE rather than in bin/tmux-agents-rows, which is where it was
+// written, because the sidebar's AGENTS section needs the identical clock and
+// this repo has already paid for the alternative: sessionState existed as two
+// byte-identical copies that stayed in sync by luck, and a drift there would
+// have had the bar and a picker disagreeing about the same pane.
+function stateSince(s, state) {
+  // A row promoted to wait by the pane-content fallback has no lastHookAt at
+  // all -- scout never saw a hook fire for it, that's the whole reason it
+  // needed the fallback. Falling back to lastUpdated (the session record is
+  // still being written while the pane sits on a dialog) gives it a real
+  // duration instead of ms=-1, which would render as "--" and, worse, sort it
+  // dead last among the waits -- burying exactly the row that most needs
+  // surfacing.
+  if (state === 'wait') return s.lastHookAt || s.lastUpdated
+  if (state === 'busy') return s.turnStartedAt
+  return s.turnEndedAt || s.lastUpdated
+}
+
 function claimsPaneGone(session) {
   return session.terminalKind === 'paneGone' ||
     /no longer exists/.test(String(session.staleReason || ''))
@@ -242,13 +264,68 @@ function computeScoutStates() {
     if (n) paneSubs.set(s.tmuxPane, (paneSubs.get(s.tmuxPane) || 0) + n)
   }
 
-  // ONE list-panes for both rollups. Two calls would be two forks and, worse,
-  // two snapshots of a pane list another process is changing underneath us.
+  // ONE list-panes for all THREE rollups. Two calls would be two forks and,
+  // worse, two snapshots of a pane list another process is changing underneath
+  // us.
   const panesRaw = tmux(['list-panes', '-a', '-F', '#{window_id} #{pane_id}'])
   return {
     states: windowStates(panesRaw, paneState),
     subs: windowSums(panesRaw, paneSubs),
+    rows: paneRows(panesRaw, paneState, active),
   }
+}
+
+// Per-PANE rows for the sidebar's AGENTS section: one entry per agent pane with
+// its state and the moment it entered that state.
+//
+// Window states cannot answer this. They roll panes up by highest priority, so
+// a split holding a waiting agent and a busy one reports one window and one
+// state -- which is right for a tab colour and wrong for a list of agents. This
+// keeps the panes separate and carries the windowId so a caller that wants a
+// human label can look one up without this file learning about window names.
+//
+// The timestamp travels, not the duration. A consumer redrawing once a second
+// off a value written once per status-interval would show an age frozen for
+// five seconds at a time and up to five seconds stale; given the instant it
+// started, it can tick its own clock. Same reason the screensaver's banner
+// keeps the time an agent FIRST asked rather than a running total.
+function paneRows(panesRaw, paneState, active) {
+  const winOf = new Map()
+  for (const line of String(panesRaw || '').trim().split('\n')) {
+    const [win, pane] = line.split(' ')
+    if (win && pane) winOf.set(pane, win)
+  }
+
+  // A pane may carry several scout sessions. Prefer one whose own state IS the
+  // pane's final state, so the clock is read off the record that produced it --
+  // a pane promoted to `wait` by the content scrape has no such session, and
+  // then any of them gives a usable lastUpdated.
+  const byPane = new Map()
+  for (const s of active) {
+    if (!s.tmuxPane) continue
+    const list = byPane.get(s.tmuxPane)
+    if (list) list.push(s)
+    else byPane.set(s.tmuxPane, [s])
+  }
+
+  const out = []
+  for (const [pane, state] of paneState) {
+    const sessions = byPane.get(pane) || []
+    const exact = sessions.find((s) => sessionState(s) === state)
+    const chosen = exact || sessions[0]
+    if (!chosen) continue
+    const ts = stateSince(chosen, state)
+    out.push({
+      pane,
+      state,
+      windowId: winOf.get(pane) || null,
+      // null, never a sentinel: a -1 a consumer has to know about is one that
+      // eventually renders an agent as having waited negative time, which is
+      // the reasoning tmux-agents-rows' --json already records for `seconds`.
+      since: typeof ts === 'number' && ts > 0 ? ts : null,
+    })
+  }
+  return out
 }
 
 // Roll per-pane counts up to their windows by SUMMING -- unlike states, which
@@ -295,12 +372,69 @@ function scoutSubagents() {
   return all === null ? null : all.subs
 }
 
+// Rows -> the single-line value bin/tmux-window-sidebar reads as @agents-rows.
+//
+// Here rather than in tmarchy-tick so it is reachable by a test with no tmux
+// server and no scout file: the ordering and the sanitising below are the two
+// things most worth pinning and both were unreachable while this was eight
+// lines inside the tick.
+//
+// SORTED HERE, waiting first and then longest in state -- prefix + A's order.
+// The consumer trims to fit by dropping from the tail, so this ordering is what
+// makes it impossible for a trim to drop an agent that needs you; the sidebar
+// deliberately does not re-sort.
+//
+// SINGLE LINE: the consumer reads it out of a tmux format, so a newline would
+// put half a row where the next field belongs. Rows are separated by US (0x1f)
+// and within a row the LABEL IS LAST, space-separated, because it is the only
+// field that may contain spaces.
+//
+// Control bytes are stripped from the label, which does two jobs at once: it
+// makes the row separator unambiguous, and it stops an escape sequence in a
+// window name being executed by the terminal the sidebar writes to -- the
+// bin/tmux-files lesson, where a path's control bytes had to be stripped before
+// they reached a header.
+const AGENT_RS = '\x1f'
+const AGENT_RANK = { wait: 0, busy: 1, done: 2, idle: 3 }
+
+function encodeAgentRows(rows, windowNames) {
+  if (!rows || !rows.length) return ''
+  const names = windowNames || new Map()
+  return rows
+    .slice()
+    .sort((a, b) => {
+      const r = (AGENT_RANK[a.state] ?? 9) - (AGENT_RANK[b.state] ?? 9)
+      if (r) return r
+      // Longest in state first. A missing timestamp sorts LAST within its
+      // group, not first: "we do not know" is not "has waited longest".
+      return (a.since || Infinity) - (b.since || Infinity)
+    })
+    .map((r) => {
+      const raw = names.get(r.windowId) || r.pane || ''
+      /* eslint-disable-next-line no-control-regex */
+      const label = String(raw).replace(/[\x00-\x1f\x7f]/g, '').trim() || String(r.pane || '?')
+      const ts = r.since ? Math.floor(r.since / 1000) : 0
+      return `${r.state} ${ts} ${label}`
+    })
+    .join(AGENT_RS)
+}
+
+function scoutRows() {
+  const all = scoutAll()
+  return all === null ? null : all.rows
+}
+
 function resetScoutStates() {
   memo = undefined
 }
 
 module.exports = {
   scoutStates,
+  scoutRows,
+  paneRows,
+  encodeAgentRows,
+  AGENT_RS,
+  stateSince,
   scoutSubagents,
   windowSums,
   resetScoutStates,

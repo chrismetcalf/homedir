@@ -838,8 +838,9 @@ echo "draw: theme work is cached"
 SHIM=$(mktemp -d)
 cat > "$SHIM/tmux" <<'SHIMEOF'
 #!/bin/sh
+[ -n "${SBTEST_CALLS:-}" ] && printf '%s\n' "$1" >> "$SBTEST_CALLS"
 case "$1" in
-  display-message) printf '24 2 30 1 %s\n' "${SBTEST_MARKER:-}" ;;
+  display-message) printf '24 2 30 1 %s %s %s\n' "${SBTEST_AGENTS:-on}" "${SBTEST_MARKER:--}" "${SBTEST_ROWS:-}" ;;
   list-windows)    printf '1 0 none 0 win-a\n' ;;
   list-panes)      printf '1 0 /nonexistent-path\n' ;;
 esac
@@ -1123,6 +1124,154 @@ else
     lx kill-server 2>/dev/null
     rm -rf "$LIVE_TD" "$LIVE_FH"
 fi
+
+# --- the AGENTS section -----------------------------------------------------
+# One row per live agent PANE, as against the WINDOWS section's one per window.
+# The data arrives as a single tmux option written by tmarchy-tick; the encoding
+# half is pinned in tmarchy/test/scout.test.js, this is the decode and render.
+echo "agents: rows"
+RS_A=$'\037'
+C_WAIT="W"; C_BUSY="B"; C_DONE="D"; C_IDLE="I"; C_NAME=""; C_HEAD=""; C_SUB=""
+
+# Deliberately NOT in the tick's order, to prove nothing here re-sorts.
+AV="wait 1000 needy${RS_A}busy 900 a long window name indeed${RS_A}done 1500 otto${RS_A}idle 0 quiet"
+
+agent_rows "$AV" 1600 24 10
+assert_eq "every row in the value is parsed" "4" "${#_AROWS[@]}"
+
+# ORDER IS NOT RECOMPUTED. The tick sorts (it has the timestamps) and the
+# sidebar trims from the tail, which together are what stop a trim dropping an
+# agent that needs you. Re-sorting here would be a second ordering rule that
+# could disagree with prefix + A.
+ORDER=""
+for r in "${_AROWS[@]}"; do ORDER="$ORDER${r%%"$TAB"*} "; done
+assert_eq "the tick's order is preserved verbatim" "wait busy done idle " "$ORDER"
+
+# The label is the LAST field precisely so this works; parsing it as anything
+# but the remainder truncates at the first space. Measured on a WIDE pane: at 24
+# columns the name is truncated to fit, so the narrow form tested truncation
+# rather than the property it is named for, and failed against correct code.
+agent_rows "$AV" 1600 40 10
+assert_eq "a window name with spaces survives" "1" \
+    "$(case "${_AROWS[1]}" in *"a long window name indeed"*) echo 1 ;; *) echo 0 ;; esac)"
+agent_rows "$AV" 1600 24 10
+
+# Alignment: a row wider than the pane wraps and shoves everything below it
+# down, which reads as a layout bug rather than an arithmetic one.
+WIDTHS=""
+for r in "${_AROWS[@]}"; do t="${r#*"$TAB"}"; WIDTHS="$WIDTHS${#t} "; done
+assert_eq "every row is exactly the pane width" "24 24 24 24 " "$WIDTHS"
+
+# The age is computed from the instant the state began, not read as a duration.
+# A duration written once per status-interval would sit frozen for five seconds
+# at a time; this is what makes it tick every second.
+agent_rows "wait 1000 x" 1060 24 10; A1="${_AROWS[0]#*"$TAB"}"
+agent_rows "wait 1000 x" 1600 24 10; A2="${_AROWS[0]#*"$TAB"}"
+assert_eq "a minute later reads as 1m"  "1" "$(case "$A1" in *1m*) echo 1 ;; *) echo 0 ;; esac)"
+assert_eq "ten minutes later reads 10m" "1" "$(case "$A2" in *10m*) echo 1 ;; *) echo 0 ;; esac)"
+
+# An unknown timestamp is an em dash, never a number: an agent shown as having
+# waited 0s when nobody knows is worse than one that admits it.
+agent_rows "idle 0 q" 1600 24 10
+assert_eq "an unknown start renders as a dash" "1" \
+    "$(case "${_AROWS[0]}" in *—*) echo 1 ;; *) echo 0 ;; esac)"
+
+# A row that lost a field must be dropped, not rendered half-parsed: ${row#* }
+# on a lone token returns the token, so without the guards a malformed row would
+# print its own state as its label.
+agent_rows "wait${RS_A}busy 900 ok${RS_A}lonely" 1600 24 10
+assert_eq "malformed rows are skipped, not half-rendered" "1" "${#_AROWS[@]}"
+assert_eq "and the good row still parses" "1" \
+    "$(case "${_AROWS[0]}" in *ok*) echo 1 ;; *) echo 0 ;; esac)"
+
+# Trimming takes the TAIL, so the leading wait is the last thing to go.
+agent_rows "$AV" 1600 24 2
+assert_eq "a trim keeps the head" "2" "${#_AROWS[@]}"
+assert_eq "and the head is still the waiting agent" "wait" "${_AROWS[0]%%"$TAB"*}"
+
+agent_rows "" 1600 24 10
+assert_eq "an empty option is no rows, not one blank row" "0" "${#_AROWS[@]}"
+
+echo "agents: the three-way budget"
+budget 24 5 4
+assert_eq "agents get their rows"              "4"  "$_BUDGET_A"
+assert_eq "windows keep their half-pane cap"   "5"  "$_BUDGET_W"
+assert_eq "changed gets what is left"          "9"  "$_BUDGET_C"
+# An absent AGENTS must not charge CHANGED two rows for a header nobody draws.
+budget 24 5 0
+assert_eq "no agents means no agents rows"     "0"  "$_BUDGET_A"
+assert_eq "and CHANGED gets that room back"    "15" "$_BUDGET_C"
+# Capped at a quarter, so a long agent list cannot eat the pane.
+budget 40 2 30
+assert_eq "agents cap at a quarter of the pane" "10" "$_BUDGET_A"
+# Dropped HEADER AND ALL when the room is under AGENTS_MIN -- a rule with
+# nothing under it reads as broken rather than absent.
+budget 9 4 3
+assert_eq "agents are dropped entirely when they cannot fit" "0" "$_BUDGET_A"
+assert_eq "windows still render in a tiny pane"              "4" "$_BUDGET_W"
+budget 1 3 3
+assert_eq "a one-row pane still lists a window" "1" "$_BUDGET_W"
+assert_eq "a one-row pane drops AGENTS"         "0" "$_BUDGET_A"
+
+echo "agents: through draw, on the 1 Hz path"
+SHIM2=$(mktemp -d)
+cat > "$SHIM2/tmux" <<'SHIM2EOF'
+#!/bin/sh
+[ -n "${SBTEST_CALLS:-}" ] && printf '%s\n' "$1" >> "$SBTEST_CALLS"
+case "$1" in
+  display-message) printf '24 2 30 1 %s %s %s\n' "${SBTEST_AGENTS:-on}" "${SBTEST_MARKER:--}" "${SBTEST_ROWS:-}" ;;
+  list-windows)    printf '1 0 none 0 win-a\n' ;;
+  list-panes)      printf '1 0 /nonexistent-path\n' ;;
+esac
+SHIM2EOF
+chmod +x "$SHIM2/tmux"
+(
+    PATH="$SHIM2:$PATH"
+    export SBTEST_MARKER="#1a1b26"
+    export SBTEST_ROWS="wait 10 needy${RS_A}busy 20 workin"
+    theme_colours() { C_WAIT="W"; C_BUSY="B"; C_DONE="D"; C_IDLE="I"; C_NAME=""; C_HEAD="H"; C_SUB=""; }
+    theme_load() { :; }
+    theme_invalidate() { :; }
+    PANE="%0"
+
+    OUT=$(draw 2>/dev/null)
+    case "$OUT" in *AGENTS*) pass "draw renders an AGENTS header" ;;
+        *) fail "draw renders an AGENTS header" "AGENTS in output" "$OUT" ;; esac
+    case "$OUT" in *needy*) pass "draw renders an agent row" ;;
+        *) fail "draw renders an agent row" "needy in output" "$OUT" ;; esac
+    # The preference is a tmux option, and `off` is the only value that disables
+    # it: an absent option reads as on.
+    export SBTEST_AGENTS="off"
+    OUT=$(draw 2>/dev/null)
+    case "$OUT" in *AGENTS*) fail "@sidebar-agents off removes the section" "no AGENTS" "$OUT" ;;
+        *) pass "@sidebar-agents off removes the section" ;; esac
+    case "$OUT" in *WINDOWS*) pass "and the rest of the sidebar is untouched" ;;
+        *) fail "and the rest of the sidebar is untouched" "WINDOWS in output" "$OUT" ;; esac
+
+    # THE COST ASSERTION. draw runs once a second in every window, forever. The
+    # whole design of this section is that the rows ride along on the
+    # display-message draw already makes, so the section must add NO tmux call.
+    # Measured by counting, because the output is identical either way.
+    export SBTEST_AGENTS="on"
+    # The 3-second git refresh is pinned OFF for the measurement. Without this
+    # the two draws can land either side of it, so the count differs by the
+    # refresh's own list-panes and the check fails for a reason that has nothing
+    # to do with the section -- a timing margin tuned on an idle box, which is
+    # the flake bin/tmarchy-saver-selftest already records.
+    REFRESH_EVERY=999999
+    LAST_REFRESH=$SECONDS
+    CL1=$(mktemp); SBTEST_CALLS="$CL1" SBTEST_ROWS="" draw >/dev/null 2>&1
+    CL2=$(mktemp); SBTEST_CALLS="$CL2" SBTEST_ROWS="wait 10 a${RS_A}busy 20 b${RS_A}done 30 c" draw >/dev/null 2>&1
+    N1=$(wc -l < "$CL1" | tr -d ' '); N2=$(wc -l < "$CL2" | tr -d ' ')
+    if [ "$N1" = "$N2" ]; then
+        pass "a full AGENTS section costs no extra tmux call ($N2 either way)"
+    else
+        fail "a full AGENTS section costs no extra tmux call" "$N1" "$N2"
+    fi
+    rm -f "$CL1" "$CL2"
+    exit "$FAILED"
+) || FAILED=1
+rm -rf "$SHIM2"
 
 # --- bash 3.2 -----------------------------------------------------------------
 # This repo deploys to macOS boxes without Homebrew, where /usr/bin/env bash is

@@ -15,7 +15,7 @@ const { loadSegments, renderSegments } = require('../lib/segments')
 const { currentContext, allWindows, allPanes, hasContext } = require('../lib/context')
 const { sshHostUnder } = require('../segments.d/remote')
 const { renamePlan, planToOps } = require('../lib/ssh-name')
-const { scoutStates, scoutSubagents } = require('../lib/scout')
+const { scoutStates, scoutSubagents, scoutRows, encodeAgentRows } = require('../lib/scout')
 const { tmux } = require('../lib/tmux')
 const { decodeState, announcePlan, statusLineTtys } = require('../lib/alerts')
 
@@ -183,6 +183,31 @@ function main() {
   // Computed before the flush so the remembered set rides in the same batch:
   // a toast that fails to render must not be re-fired on every later tick, so
   // the record has to land whether the message does or not.
+  // The sidebar's AGENTS section. Written HERE, once per status-interval,
+  // rather than let each sidebar ask: the sidebar's draw path is builtins-only
+  // on a 1 Hz timer in every window, so a node spawn per window per second is
+  // the fork storm this whole design exists to avoid. One option, written once,
+  // read by every sidebar out of the single `tmux show -g` its theme cache
+  // already does per draw -- so the section costs no fork at all.
+  //
+  // SORTED HERE TOO, for the same reason: waiting first, then longest in state,
+  // which is prefix + A's order. It means a sidebar trimming the section to fit
+  // can never drop an agent that needs you, without the sidebar knowing why.
+  //
+  // SINGLE LINE, deliberately. A consumer reads it out of `tmux show -g`
+  // output, which is line-based, so a newline in the value would put half a row
+  // where the next option should be. Rows are separated by US (0x1f) and the
+  // label is LAST within a row, space-separated -- the sidebar's existing
+  // `read -r active idx scout subs name` convention, because the label is the
+  // only field that may contain spaces. Control bytes are stripped from the
+  // label, which is what makes the separator unambiguous AND keeps an escape
+  // sequence in a window name from being executed by the terminal the sidebar
+  // writes to (the bin/tmux-files lesson).
+  const rows = scoutRows()
+  if (rows) {
+    ops.push({ scope: 'global', name: '@agents-rows', value: encodeAgentRows(rows, windowNames) || null })
+  }
+
   const plan = announcePlan_(states, windowNames)
   if (plan) ops.push({ scope: 'global', name: '@alert-waiting', value: plan.nextState })
 

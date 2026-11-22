@@ -366,21 +366,145 @@ changed_rows() {
 
 # Pane height + window count -> how many rows each section gets.
 #
+# --- agents ------------------------------------------------------------------
+# One row per live AGENT PANE, as opposed to the WINDOWS section's one row per
+# window. The two are not the same question: window state is a roll-up by
+# highest priority, so a split holding a waiting agent and a busy one is one
+# window showing one colour -- right for a tab, wrong for a list of agents.
+#
+# The data is NOT gathered here. tmarchy-tick writes @agents-rows once per
+# status-interval and this reads it out of the single `tmux show -g` the theme
+# cache already does per draw, so the whole section costs no fork: the draw path
+# runs at 1 Hz in every window and a node spawn per window per second is the
+# fork storm this design exists to avoid.
+#
+# Glyphs are tmux-goto's, by codepoint, so a waiting agent looks the same in the
+# picker and in the sidebar; idle borrows the CHANGED column's dot. Both sets are
+# already proven to render in this repo's three terminals, which is the bar for
+# a new glyph here -- a font that lacks one draws a box, and a 24-column row is
+# a bad place to find that out.
+AGENT_RS=$'\037'
+AGLYPH_WAIT='󰀦'
+AGLYPH_BUSY='󰔟'
+AGLYPH_DONE='󰄬'
+AGLYPH_IDLE='·'
+
+# "state<TAB>text" rows in _AROWS, in the order the tick sorted them (waiting
+# first, then longest in state). The ORDER IS NOT RECOMPUTED here: the tick has
+# the timestamps and sorts there, which is what lets a trim to fit drop only
+# from the tail and so never drop an agent that needs you.
+#
+# Builtins only, and that rules out the obvious forms. `IFS=$'\037' read -ra`
+# needs a here-string, which bash backs with a TEMP FILE until 5.1 -- once a
+# second in every sidebar pane, which is the cost changed_rows was restructured
+# to avoid. So the split is parameter expansion in a while loop.
+#
+# Assigns _AROWS; writes nothing to stdout.
+AGENTS_MIN=2
+AGENT_HARD_CAP=64
+agent_rows() {
+    local val="${1:-}" now="${2:-0}" w="${3:-24}" max="${4:-0}"
+    _AROWS=()
+    [ -n "$val" ] || return 0
+    [ "$max" -gt 0 ] || return 0
+
+    local rest="$val" row rem state ts label glyph age avail n=0
+    while [ -n "$rest" ] && [ "$n" -lt "$max" ] && [ "$n" -lt "$AGENT_HARD_CAP" ]; do
+        row="${rest%%"$AGENT_RS"*}"
+        if [ "$row" = "$rest" ]; then rest=""; else rest="${rest#*"$AGENT_RS"}"; fi
+        [ -n "$row" ] || continue
+
+        # state ts label, label LAST because it is the only field that may
+        # contain spaces. A row with fewer than three fields is skipped rather
+        # than rendered half-parsed: ${row#* } on a single token returns the
+        # token itself, so without these guards a malformed row would show its
+        # own state as its label.
+        state="${row%% *}"; [ "$state" = "$row" ] && continue
+        rem="${row#* }"
+        ts="${rem%% *}"; [ "$ts" = "$rem" ] && continue
+        label="${rem#* }"
+        [ -n "$label" ] || continue
+
+        case "$state" in
+        wait) glyph="$AGLYPH_WAIT" ;;
+        busy) glyph="$AGLYPH_BUSY" ;;
+        done) glyph="$AGLYPH_DONE" ;;
+        *)    glyph="$AGLYPH_IDLE" ;;
+        esac
+
+        # The age is computed HERE from the instant the state began, not read
+        # as a duration. The tick writes the timestamp precisely so this can
+        # tick every second; a duration written once per status-interval would
+        # sit frozen for five seconds at a time and be up to five stale.
+        case "$ts" in
+        ''|*[!0-9]*) age='—' ;;
+        *)  if [ "$now" -gt 0 ] && [ "$ts" -gt 0 ] && [ "$now" -ge "$ts" ]; then
+                age_str "$((now - ts))"; age="$_ret"
+            else
+                age='—'
+            fi ;;
+        esac
+
+        # lead(1) + glyph(1) + gap(1) + label + gap(1) + age
+        avail=$((w - 4 - ${#age}))
+        [ "$avail" -lt 3 ] && avail=3
+        # Truncated from the RIGHT, keeping the prefix: these are window names,
+        # and the sidebar's own note on trunc_left says the prefix is what
+        # identifies a window where the basename identifies a file.
+        [ "${#label}" -gt "$avail" ] && label="${label:0:$((avail - 1))}…"
+
+        # Padded by VISIBLE length -- there are no escapes inside the text, the
+        # colour wraps the finished row, so this cannot push the row past the
+        # pane edge the way padding an escaped string would.
+        local pad=$((avail - ${#label}))
+        [ "$pad" -lt 0 ] && pad=0
+        local spaces=""
+        while [ "$pad" -gt 0 ]; do spaces="$spaces "; pad=$((pad - 1)); done
+        _AROWS+=("${state}${TAB} ${glyph} ${label}${spaces} ${age}")
+        n=$((n + 1))
+    done
+}
+
 # WINDOWS takes what it needs up to a ceiling of half the pane; under that
 # ceiling it takes only what it has. CHANGED gets everything left. Below
 # CHANGED_MIN rows of room the section is dropped HEADER AND ALL -- a rule
 # with nothing under it reads as broken rather than absent, which is the
 # screensaver panel's rule for exactly the same reason.
-# Assigns _BUDGET_W and _BUDGET_C; writes nothing to stdout.
+# AGENTS sits between them, capped at a QUARTER of the pane. It ranks above
+# CHANGED because it is the only section about work waiting on you -- the
+# screensaver panel ranks its own AGENTS section first for the same reason --
+# and below WINDOWS because the window list is why the sidebar exists. At one
+# row of room the window list still wins.
+#
+# Each section's header costs two rows (the header and a blank), and AGENTS only
+# pays for its own when it has rows -- otherwise an absent section would quietly
+# charge CHANGED two rows for a header nobody draws.
+#
+# Assigns _BUDGET_W, _BUDGET_A and _BUDGET_C; writes nothing to stdout.
 CHANGED_MIN=2
 budget() {
-    local h="${1:-0}" nwin="${2:-0}" cap wrows crows
+    local h="${1:-0}" nwin="${2:-0}" nagent="${3:-0}" cap wrows arows crows acap aavail used
     cap=$((h / 2)); [ "$cap" -lt 1 ] && cap=1
     wrows=$nwin; [ "$wrows" -gt "$cap" ] && wrows=$cap
-    # Two headers, each with a blank line under it.
-    crows=$((h - wrows - 4))
+
+    acap=$((h / 4)); [ "$acap" -lt 1 ] && acap=1
+    # Room left after WINDOWS and both headers.
+    aavail=$((h - wrows - 4))
+    arows=$nagent
+    [ "$arows" -gt "$acap" ] && arows=$acap
+    [ "$arows" -gt "$aavail" ] && arows=$aavail
+    # Dropped HEADER AND ALL below AGENTS_MIN rows of room -- a rule with
+    # nothing under it reads as broken rather than absent.
+    [ "$aavail" -lt "$AGENTS_MIN" ] && arows=0
+    [ "$arows" -lt 0 ] && arows=0
+
+    used=$((wrows + 2))
+    [ "$arows" -gt 0 ] && used=$((used + arows + 2))
+    crows=$((h - used - 2))
     [ "$crows" -lt "$CHANGED_MIN" ] && crows=0
+
     _BUDGET_W=$wrows
+    _BUDGET_A=$arows
     _BUDGET_C=$crows
 }
 
@@ -553,19 +677,40 @@ LAST_REFRESH=-999
 REFRESH_EVERY=3
 draw() {
 	local info W NP H ACTIVE theme namew active idx scout name col nm ln
+	local SBAGENTS AROWS agentrow astate atext
 	local apath nrepo line subs tag tagpart row rec text
 	# Dimensions + pane count + height + active + theme marker. The marker
 	# (@theme-bg) is last so a value containing special characters won't disturb
 	# earlier fields. If we're the only pane left (the main shell exited),
 	# self-destruct so the window doesn't linger as a lone sidebar.
-	info=$(tmux display-message -p -t "$PANE" '#{pane_width} #{window_panes} #{pane_height} #{window_active} #{@theme-bg}' 2>/dev/null) || exit 0
-	# shellcheck disable=SC2086
-	set -- $info
-	W="${1:-24}"
-	NP="${2:-2}"
-	H="${3:-24}"
-	ACTIVE="${4:-0}"
-	theme="${5:-}"
+	#
+	# @agents-rows rides along here, exactly as the theme marker does, and for
+	# the same reason: this display-message is ALREADY one fork per draw, the
+	# theme cache is only refreshed when the marker changes (so the rows cannot
+	# be read from it -- they would be frozen at first load), and asking for
+	# them separately would be a second fork once a second in every window.
+	#
+	# It must be LAST, because it is the only field that may contain spaces.
+	# The two optional fields before it carry SENTINELS rather than being
+	# allowed to come back empty: an empty field mid-format collapses under word
+	# splitting and shifts every field after it, which is the trap bin/tmux-goto
+	# documents for its sidebar flag -- there it put a label where a flag should
+	# have been, here it would put a window name where the theme marker goes.
+	info=$(tmux display-message -p -t "$PANE" '#{pane_width} #{window_panes} #{pane_height} #{window_active} #{?@sidebar-agents,#{@sidebar-agents},on} #{?@theme-bg,#{@theme-bg},-} #{@agents-rows}' 2>/dev/null) || exit 0
+	# Parameter expansion, NOT `set -- $info`: that word-splits, so the one
+	# field which may contain spaces would arrive as several positional
+	# parameters -- and it globs, which a value nobody here controls should not
+	# be exposed to. Each field is taken off the front and the remainder is the
+	# last one.
+	local _r
+	W="${info%% *}";       _r="${info#* }"
+	NP="${_r%% *}";        _r="${_r#* }"
+	H="${_r%% *}";         _r="${_r#* }"
+	ACTIVE="${_r%% *}";    _r="${_r#* }"
+	SBAGENTS="${_r%% *}";  _r="${_r#* }"
+	theme="${_r%% *}";     AROWS="${_r#* }"
+	[ "$theme" = "-" ] && theme=""
+	W="${W:-24}"; NP="${NP:-2}"; H="${H:-24}"; ACTIVE="${ACTIVE:-0}"
 	[ "${NP:-2}" -le 1 ] && exit 0
 	# Re-read the theme only when the marker changed. The marker is appended to
 	# the display-message above, so detecting the change is free, and the
@@ -651,7 +796,23 @@ draw() {
 	done < <(tmux list-windows -t "$PANE" \
 		-F '#{window_active} #{window_index} #{?@scout-state,#{@scout-state},none} #{?@scout-subagents,#{@scout-subagents},0} #{window_name}' 2>/dev/null)
 
-	budget "$H" "${#winrows[@]}"
+	# Parsed BEFORE the budget, because the budget needs to know whether the
+	# section has any rows at all: an empty AGENTS must not charge CHANGED two
+	# rows for a header nobody draws.
+	#
+	# `now` is computed per DRAW rather than reused from the 3-second git
+	# refresh below. CHANGED's ages move with its data so one stale clock suits
+	# it; an agent's age is the number you watch, so it ticks every second.
+	local now=0
+	[ "$START_EPOCH" -gt 0 ] && now=$((START_EPOCH + SECONDS))
+	_AROWS=()
+	# `off` is the only value that disables it. The preference is a tmux option
+	# so it can be set per session or globally, and an absent one reads as on.
+	if [ "$SBAGENTS" != "off" ]; then
+		agent_rows "$AROWS" "$now" "$W" "$H"
+	fi
+
+	budget "$H" "${#winrows[@]}" "${#_AROWS[@]}"
 
 	local lines=()
 	lines+=("${C_HEAD} WINDOWS${RESET}")
@@ -661,6 +822,23 @@ draw() {
 		[ "$i" -ge "$_BUDGET_W" ] && break
 		lines+=("$ln"); i=$((i + 1))
 	done
+
+	# AGENTS. The tick already sorted waiting first and longest-in-state, so a
+	# trim to fit drops from the TAIL and can never drop an agent that needs
+	# you -- which is why nothing is re-sorted here.
+	if [ "$_BUDGET_A" -gt 0 ] && [ "${#_AROWS[@]}" -gt 0 ]; then
+		lines+=("")
+		lines+=("${C_HEAD} AGENTS${RESET}")
+		i=0
+		for agentrow in "${_AROWS[@]}"; do
+			[ "$i" -ge "$_BUDGET_A" ] && break
+			astate="${agentrow%%"$TAB"*}"
+			atext="${agentrow#*"$TAB"}"
+			color_for "$astate"; col="$_ret"
+			lines+=("${col}${atext}${RESET}")
+			i=$((i + 1))
+		done
+	fi
 
 	if [ "$_BUDGET_C" -gt 0 ] && [ -n "$CHANGED_CACHE" ]; then
 		changed_rows "$CHANGED_CACHE" "$NOW_TS" "$W" "$_BUDGET_C"
