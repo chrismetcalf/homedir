@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# tmarchy-widget-selftest -- the ShellFish widget pusher.
+#
+# NOTHING HERE PUSHES. Every assertion runs against --dry-run or against the
+# throttle, because a test that buzzed a phone is a test nobody runs twice.
+# The roster is injected through TMARCHY_WIDGET_ROSTER_JSON so every shape --
+# waiting, quiet, unreadable -- is reachable without a live tmux server.
+set -uo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TMPROOT="$(mktemp -d /tmp/tmarchy-widget-selftest.XXXXXXXX)" || exit 1
+trap 'rm -rf "$TMPROOT"' EXIT
+FAILED=0
+
+pass() { printf '  ok   %s\n' "$1"; }
+fail() { printf '  FAIL %s\n       expected: %s\n       actual:   %s\n' "$1" "$2" "$3"; FAILED=1; }
+assert_eq() { [ "$2" = "$3" ] && pass "$1" || fail "$1" "$2" "$3"; }
+assert_match() { printf '%s' "$3" | grep -qE -- "$2" && pass "$1" || fail "$1" "match: $2" "$3"; }
+assert_no_match() { printf '%s' "$3" | grep -qE -- "$2" && fail "$1" "NO match: $2" "$3" || pass "$1"; }
+
+R_WAIT='{"counts":{"wait":2,"busy":1,"done":0,"idle":3},"total":6,"waiting":[{"label":"9 gift-scout","age":"3m"},{"label":"homedir","age":"12s"}]}'
+R_QUIET='{"counts":{"wait":0,"busy":1,"done":0,"idle":5},"total":6,"waiting":[]}'
+R_SLEEP='{"counts":{"wait":0,"busy":0,"done":0,"idle":6},"total":6,"waiting":[]}'
+
+run() { # state-file roster [args...]
+  local st="$1" roster="$2"; shift 2
+  TMARCHY_WIDGET_STATE="$st" TMARCHY_WIDGET_ROSTER_JSON="$roster" "$DIR/tmarchy-widget" "$@" 2>&1
+}
+
+echo "tmarchy-widget selftest"
+
+echo "content"
+out="$(run "$TMPROOT/s1" "$R_WAIT")"
+assert_match "a waiting roster leads with the count a human needs" '2 waiting' "$out"
+assert_match "and names the waiting agents" 'gift-scout' "$out"
+assert_match "with the wait colour, so a glance-sized widget still says it" '#f7768e' "$out"
+assert_match "and a progress ring for the circular form" '^  2/6$' "$out"
+assert_match "the tail count survives (it was dropped by a missing newline once)" '6 agents' "$out"
+
+# iOS has no nerd font: a private-use glyph draws as a missing-glyph box.
+assert_no_match "the nerd-font robot is stripped, not sent to a phone" $'9' "$out"
+
+out="$(run "$TMPROOT/s2" "$R_QUIET")"
+assert_match "a busy-but-unblocked roster says busy, not waiting" '1 busy' "$out"
+assert_match "and takes the busy colour rather than the wait colour" '#e0af68' "$out"
+out="$(run "$TMPROOT/s3" "$R_SLEEP")"
+assert_match "a roster with nothing running says so plainly" 'all quiet' "$out"
+
+echo "it pushes nothing without --push"
+out="$(run "$TMPROOT/s4" "$R_WAIT")"
+assert_match "a bare run only reports what it WOULD do" '^would push' "$out"
+assert_eq "and writes no state, so it cannot be mistaken for a delivery" "absent" \
+  "$([ -e "$TMPROOT/s4" ] && echo present || echo absent)"
+
+echo "throttle"
+now="$(date +%s)"
+sig="$(run "$TMPROOT/s5" "$R_WAIT" | md5sum | cut -d' ' -f1)"
+# Pretend the identical content was delivered one second ago.
+real_sig="$(TMARCHY_WIDGET_STATE=/dev/null TMARCHY_WIDGET_ROSTER_JSON="$R_WAIT" \
+  "$DIR/tmarchy-widget" 2>/dev/null | sed -n 's/^  widget //p' | md5sum | cut -d' ' -f1)"
+printf 'WIDGET_SIG=%s\nWIDGET_AT=%s\nWIDGET_WAIT=2\n' "nope" "$now" > "$TMPROOT/s6"
+out="$(run "$TMPROOT/s6" "$R_WAIT")"
+assert_match "a change inside the floor waits, rather than being throttled away by iOS" \
+  'nothing: unchanged or inside' "$out"
+
+printf 'WIDGET_SIG=%s\nWIDGET_AT=%s\nWIDGET_WAIT=1\n' "nope" "$now" > "$TMPROOT/s7"
+out="$(run "$TMPROOT/s7" "$R_WAIT")"
+assert_match "but MORE agents waiting jumps the floor, which is the whole point" \
+  'more agents waiting' "$out"
+
+printf 'WIDGET_SIG=%s\nWIDGET_AT=%s\nWIDGET_WAIT=5\n' "nope" "$((now - 9999))" > "$TMPROOT/s8"
+out="$(run "$TMPROOT/s8" "$R_WAIT")"
+assert_match "and a change outside the floor goes" 'changed' "$out"
+
+echo "refusals"
+out="$(TMARCHY_WIDGET_STATE="$TMPROOT/s9" TMARCHY_WIDGET_ROSTER_JSON=" " "$DIR/tmarchy-widget" 2>&1)"
+rc=$?
+assert_eq "an unreadable roster exits non-zero" "1" "$rc"
+assert_match "and says so rather than reporting an empty roster" 'could not read the roster' "$out"
+# This is the one lie that would matter: "all quiet" when we simply cannot see.
+assert_no_match "it must never report quiet when it cannot see" 'all quiet' "$out"
+
+out="$(run "$TMPROOT/s10" "$R_WAIT" --nonsense)"
+assert_eq "an unknown argument is refused rather than ignored" "2" "$?"
+
+echo "secrets"
+out="$(run "$TMPROOT/s11" "$R_WAIT")"
+key="$(sed -n 's/^  local key=//p' "$HOME/.shellfishrc" 2>/dev/null | head -1)"
+if [ -n "$key" ]; then
+  assert_no_match "the device push key never appears in the output" "$key" "$out"
+else
+  pass "the device push key never appears in the output (no key found to compare)"
+fi
+assert_no_match "nor does the push user id" 'secureshellfish.app' "$out"
+
+exit "$FAILED"

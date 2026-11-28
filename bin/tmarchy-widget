@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# tmarchy-widget -- the agent roster as a Secure ShellFish widget.
+#
+# The same list the tmux sidebar and the CYD displays show, pushed to the iOS
+# lock screen / home screen / watch. Source of truth is tmarchy/lib/roster.js,
+# so this cannot disagree with the other surfaces about who is waiting.
+#
+#   tmarchy-widget            # print what WOULD be pushed, push nothing
+#   tmarchy-widget --push     # actually push
+#   tmarchy-widget --push --force   # push even if nothing changed
+#
+# WHY DRY-RUN BY DEFAULT. A widget push is a notification to someone's phone.
+# Everything else in this repo can be run to see what it does; this one would
+# buzz a device, so seeing what it does and doing it are separate verbs.
+#
+# THROTTLING is the real design constraint. Secure ShellFish's own
+# documentation says frequent widget updates are throttled by the system, so a
+# 5-second cadence like the sidebar's would simply be dropped, and silently.
+# Two defences:
+#
+#   - Push only when the CONTENT CHANGES. An unchanged roster costs nothing.
+#   - A floor between pushes (TMARCHY_WIDGET_MIN_INTERVAL, default 120s),
+#     except when the waiting set grows, which is the one thing worth spending
+#     the budget on immediately.
+#
+# THE PUSH KEY lives in ~/.shellfishrc, which this sources. It is not in this
+# repo and must not be: it authenticates pushes to the user's own device.
+# Nothing here prints it, including --dry-run.
+set -uo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STATE="${TMARCHY_WIDGET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/tmarchy/widget}"
+MIN_INTERVAL="${TMARCHY_WIDGET_MIN_INTERVAL:-120}"
+TARGET="${TMARCHY_WIDGET_TARGET:-}"
+
+PUSH=0
+FORCE=0
+for a in "$@"; do
+	case "$a" in
+	--push) PUSH=1 ;;
+	--force) FORCE=1 ;;
+	-h | --help)
+		sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+		exit 0
+		;;
+	*)
+		printf 'tmarchy-widget: unknown argument: %s\n' "$a" >&2
+		exit 2
+		;;
+	esac
+done
+
+# --- the roster -------------------------------------------------------------
+# One node run, not one per field: this is the same fork discipline the rest of
+# tmarchy keeps, and a widget on a timer is exactly where a per-field shell-out
+# would quietly become a fork storm.
+read_roster() {
+	# A documented test seam, like TMUX_SIDEBAR_ROWMAP: the suite needs to
+	# drive every roster shape, and the alternative is a suite that can only
+	# assert whatever happens to be running right now.
+	if [ -n "${TMARCHY_WIDGET_ROSTER_JSON:-}" ]; then
+		printf '%s' "$TMARCHY_WIDGET_ROSTER_JSON"
+		return 0
+	fi
+	node -e '
+const { liveRoster } = require(process.argv[1] + "/tmarchy/lib/roster")
+const { agents } = liveRoster()
+const n = { wait: 0, busy: 0, done: 0, idle: 0 }
+for (const a of agents) if (n[a.state] !== undefined) n[a.state]++
+
+// Waiting agents are the whole point: they are the only state that means a
+// human is blocked. Everything else is a count.
+const waiting = agents.filter((a) => a.state === "wait")
+
+// An age the widget can show without a second line. "-" when the producer
+// never told us when the state began; inventing one would read as measured.
+const age = (s) => s == null ? "-"
+  : s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m`
+  : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`
+
+process.stdout.write(JSON.stringify({
+  counts: n,
+  total: agents.length,
+  waiting: waiting.map((a) => ({ label: a.label, age: age(a.seconds) })),
+}))
+' "$DIR" 2>/dev/null
+}
+
+ROSTER="$(read_roster)"
+# Parseable, not merely non-empty: a malformed roster used to reach node and
+# crash with a stack trace, which is a worse answer than "I could not read it".
+if [ -n "$ROSTER" ] && ! printf '%s' "$ROSTER" | node -e '
+let d = ""
+process.stdin.on("data", (c) => (d += c)).on("end", () => {
+  try { const j = JSON.parse(d); if (!j || typeof j !== "object") process.exit(1) }
+  catch { process.exit(1) }
+})' 2>/dev/null; then
+	ROSTER=""
+fi
+if [ -z "$ROSTER" ]; then
+	# A roster we could not read is NOT an empty roster, and must never be
+	# pushed as "nothing is waiting" -- that is the one lie this widget could
+	# tell that matters.
+	printf 'tmarchy-widget: could not read the roster; pushing nothing\n' >&2
+	exit 1
+fi
+
+# --- the content ------------------------------------------------------------
+# Built once and reused for the comparison, so what is compared is exactly what
+# would be pushed.
+build() {
+	node -e '
+const r = JSON.parse(process.argv[1])
+const w = r.counts.wait
+const args = []
+
+// Colour and icon carry the state to a glance-sized widget that has room for
+// nothing else -- a circular lock-screen widget shows little more than these.
+if (w > 0) {
+  args.push("--color", "#f7768e", "--icon", "person.wave.2.fill")
+} else if (r.counts.busy > 0) {
+  args.push("--color", "#e0af68", "--icon", "gearshape.2.fill")
+} else {
+  args.push("--color", "#565f89", "--icon", "moon.zzz.fill")
+}
+
+// Progress gives the circular and inline forms a ring to draw.
+args.push("--progress", `${w}/${r.total || 1}`)
+
+// The headline: what a human needs in three words.
+args.push("--text", w > 0 ? `${w} waiting` : (r.counts.busy > 0 ? `${r.counts.busy} busy` : "all quiet"))
+
+// The producer marks otto agents with a nerd-font robot, which an iPhone has
+// no font for and would draw as a missing-glyph box. Only the PRIVATE USE
+// AREAS are stripped: iOS renders real Unicode perfectly well, so folding the
+// whole label to ASCII (which the CYD needs, having an ASCII-only font) would
+// mangle any legitimately non-English window name for no reason.
+const noPUA = (t) => String(t)
+  .replace(/[\u{e000}-\u{f8ff}\u{f0000}-\u{ffffd}\u{100000}-\u{10fffd}]/gu, "")
+  .replace(/\s+/g, " ").trim()
+
+// Then the waiting agents themselves, newest-blocking last. Rectangular and
+// regular widgets stack these; smaller forms drop them, which is the right
+// degradation -- the headline above already said the important part.
+for (const a of r.waiting.slice(0, 4)) args.push("--text", `${noPUA(a.label)}  ${a.age}`)
+
+// The tail count, so a glance knows the list is not the whole picture.
+args.push("--color", "foreground", "--text",
+  `${r.total} agents - ${r.counts.busy} busy, ${r.counts.idle} idle`)
+
+process.stdout.write(args.map((x) => JSON.stringify(x)).join("\n") + "\n")
+' "$ROSTER"
+}
+
+mapfile -t ARGS < <(build | while IFS= read -r line; do printf '%s\n' "${line:1:${#line}-2}"; done)
+[ "${#ARGS[@]}" -gt 0 ] || { printf 'tmarchy-widget: built no content\n' >&2; exit 1; }
+
+# A signature of the CONTENT, so an unchanged roster costs no push at all.
+SIG="$(printf '%s\037' "${ARGS[@]}")"
+WAITING="$(printf '%s' "$ROSTER" | sed -n 's/.*"wait":\([0-9]*\).*/\1/p')"
+
+mkdir -p "${STATE%/*}"
+PREV_SIG=""
+PREV_AT=0
+PREV_WAIT=0
+if [ -r "$STATE" ]; then
+	# shellcheck disable=SC1090
+	. "$STATE" 2>/dev/null || :
+	PREV_SIG="${WIDGET_SIG:-}"
+	PREV_AT="${WIDGET_AT:-0}"
+	PREV_WAIT="${WIDGET_WAIT:-0}"
+fi
+
+NOW="$(date +%s)"
+SIG_HASH="$(printf '%s' "$SIG" | md5sum | cut -d' ' -f1)"
+
+# More agents are waiting than last time: that is the event this widget exists
+# for, so it jumps the floor.
+ESCALATED=0
+[ "${WAITING:-0}" -gt "${PREV_WAIT:-0}" ] && ESCALATED=1
+
+REASON=""
+if [ "$FORCE" = 1 ]; then REASON="forced"
+elif [ "$SIG_HASH" = "$PREV_SIG" ]; then REASON=""
+elif [ "$ESCALATED" = 1 ]; then REASON="more agents waiting"
+elif [ "$((NOW - PREV_AT))" -ge "$MIN_INTERVAL" ]; then REASON="changed"
+else REASON=""
+fi
+
+if [ "$PUSH" != 1 ]; then
+	printf 'would push (%s):\n' "${REASON:-nothing: unchanged or inside the ${MIN_INTERVAL}s floor}"
+	# One argument per line, unquoted: this is read by a human deciding whether
+	# to let it reach their phone, and by the suite.
+	for a in "${ARGS[@]}"; do printf '  %s\n' "$a"; done
+	exit 0
+fi
+
+if [ -z "$REASON" ]; then
+	exit 0
+fi
+
+# --- push -------------------------------------------------------------------
+# widget() is a shell FUNCTION from Secure ShellFish's integration, not a
+# binary, so it has to be sourced. It carries the device push key, which is why
+# that file is outside this repo and why nothing here echoes it.
+if [ ! -r "$HOME/.shellfishrc" ]; then
+	printf 'tmarchy-widget: no ~/.shellfishrc; nothing to push through\n' >&2
+	exit 1
+fi
+# shellcheck disable=SC1091
+. "$HOME/.shellfishrc" >/dev/null 2>&1 || :
+if ! command -v widget >/dev/null 2>&1; then
+	printf 'tmarchy-widget: ~/.shellfishrc defines no widget function\n' >&2
+	exit 1
+fi
+
+if [ -n "$TARGET" ]; then
+	widget --target "$TARGET" "${ARGS[@]}" >/dev/null 2>&1
+else
+	widget "${ARGS[@]}" >/dev/null 2>&1
+fi
+rc=$?
+
+if [ "$rc" -eq 0 ]; then
+	# Recorded only on success, so a failed push retries on the next run
+	# instead of being remembered as delivered.
+	printf 'WIDGET_SIG=%s\nWIDGET_AT=%s\nWIDGET_WAIT=%s\n' \
+		"$SIG_HASH" "$NOW" "${WAITING:-0}" > "$STATE"
+	chmod 600 "$STATE"
+else
+	printf 'tmarchy-widget: push failed (rc=%s)\n' "$rc" >&2
+fi
+exit "$rc"
