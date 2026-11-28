@@ -19,7 +19,14 @@
 # PREREQUISITE, once per host (esptool is not installed on cardy, and Debian 13
 # is PEP-668 externally-managed so a bare pip3 install is refused):
 #
-#   ssh cardy 'pipx install esptool || pip3 install --user --break-system-packages esptool'
+#   ssh cardy 'python3 -m venv ~/.venvs/esptool &&
+#              ~/.venvs/esptool/bin/pip install esptool &&
+#              mkdir -p ~/.local/bin &&
+#              ln -sf ~/.venvs/esptool/bin/esptool ~/.local/bin/esptool'
+#
+# A venv, not pipx and not --break-system-packages: cardy has no pipx, and
+# Debian 13 ships /usr/lib/python3.13/EXTERNALLY-MANAGED so a bare pip3 install
+# is refused outright.
 #
 #   tmarchy-dashboard-flash                 # compile, flash, publish
 #   tmarchy-dashboard-flash --compile-only  # stop after building
@@ -69,10 +76,25 @@ say "checking $HOST"
 ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" true 2>/dev/null ||
 	die "cannot reach $HOST over ssh (it is a Tailscale name; is the tailnet up?)"
 
-if ! ssh -o BatchMode=yes "$HOST" 'command -v esptool >/dev/null 2>&1 || command -v esptool.py >/dev/null 2>&1'; then
-	die "$HOST has no esptool. Run this once, then retry:
-    ssh $HOST 'pipx install esptool || pip3 install --user --break-system-packages esptool'"
-fi
+# A NON-INTERACTIVE ssh gets PATH=/usr/local/bin:/usr/bin:/bin:/usr/games -- it
+# sources no profile, so ~/.local/bin is NOT on it. `command -v esptool` therefore
+# reports nothing on a host where esptool is installed and working, which is
+# exactly the false refusal you hit at the worst moment. Resolve it by looking.
+ESPTOOL="$(ssh -o BatchMode=yes "$HOST" '
+for c in esptool esptool.py "$HOME/.local/bin/esptool" "$HOME/.venvs/esptool/bin/esptool"; do
+	p="$(command -v "$c" 2>/dev/null || { [ -x "$c" ] && printf %s "$c"; })"
+	[ -n "$p" ] && { printf %s "$p"; exit 0; }
+done
+exit 1' 2>/dev/null)" || ESPTOOL=""
+
+[ -n "$ESPTOOL" ] || die "$HOST has no esptool. Run this once, then retry:
+    ssh $HOST 'python3 -m venv ~/.venvs/esptool &&
+               ~/.venvs/esptool/bin/pip install esptool &&
+               mkdir -p ~/.local/bin &&
+               ln -sf ~/.venvs/esptool/bin/esptool ~/.local/bin/esptool'
+  (a venv, because Debian 13 is PEP-668 externally-managed and cardy has no pipx)"
+
+say "esptool at $ESPTOOL ($(ssh -o BatchMode=yes "$HOST" "'$ESPTOOL' version 2>/dev/null | head -1"))"
 
 if ! ssh -o BatchMode=yes "$HOST" "test -e '$PORT'"; then
 	avail="$(ssh -o BatchMode=yes "$HOST" 'ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null' || true)"
@@ -89,7 +111,7 @@ scp -q "$BIN" "$HOST:$REMOTE"
 
 say "flashing $PORT"
 ssh -o BatchMode=yes -t "$HOST" \
-	"esptool --chip esp32 --port '$PORT' --baud 460800 write_flash 0x10000 '$REMOTE'" ||
+	"'$ESPTOOL' --chip esp32 --port '$PORT' --baud 460800 write_flash 0x10000 '$REMOTE'" ||
 	die "the flash failed. The device may be half-written: hold BOOT and retry before assuming hardware."
 
 # --- 5. publish the SAME build for OTA --------------------------------------
