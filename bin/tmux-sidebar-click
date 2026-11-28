@@ -1,19 +1,71 @@
 #!/usr/bin/env bash
-# Select the window whose row was clicked in the sidebar pane.
-# Args: <mouse_y> <session_name>.
+# Act on the sidebar row that was clicked.
+# Args: <mouse_y> <session_name> [sidebar_pane_id]
 #
-# Sidebar layout (see tmux-window-sidebar): row 0 = "WINDOWS" header,
-# row 1 = blank, rows 2.. = one window each, in `list-windows` order. The
-# sidebar pane is anchored top-left, so mouse_y is also its row index.
-# Bound via MouseDown1Pane in .tmux.conf (only fires over a @sidebar-pane).
+# THE LAYOUT IS READ, NOT COMPUTED. This used to assume "row 0 is the header,
+# row 1 is blank, rows 2+ are windows in list-windows order" and index straight
+# into `list-windows`. That assumption died when the sidebar grew its AGENTS and
+# CHANGED sections below the window list, in two ways:
+#
+#   - A click below the window list ran off the end of `list-windows`, leaving
+#     the final `[ -n "$win" ]` as the script's exit status -- so every such
+#     click reported `'tmux-sidebar-click 17 main' returned 1` in the status
+#     line, which is how this was found.
+#   - Worse and silent: when WINDOWS is truncated to its half-pane ceiling, a
+#     click on an AGENTS row still lands INSIDE list-windows range and selects
+#     a window that was cut from the list. Wrong window, no error.
+#
+# bin/tmux-window-sidebar now writes one line per painted row to $ROWMAP as it
+# draws -- `win @3`, `agent %17`, or `-` for a header, a blank, or a row with no
+# meaning yet. Reading that is the only way to map a click back to a thing: with
+# multi-line agent rows, `y` is not arithmetic any more.
 set -u
 
 y="${1:-}"
 sess="${2:-}"
+pane="${3:-${TMUX_PANE:-}}"
 [ -n "$y" ] && [ -n "$sess" ] || exit 0
 
-idx=$((y - 2)) # skip the header + blank line
-[ "$idx" -ge 0 ] || exit 0
+# The pane argument is validated like every other id here. It arrives from
+# `#{pane_id}` in the binding -- NOT `#{mouse_pane}`, which is not a tmux format
+# at all (3.6 has mouse_x, mouse_y, mouse_word, mouse_line and no mouse_pane);
+# that expands to empty, and an empty pane would resolve $ROWMAP to the
+# directory itself and make every click a silent no-op.
+if [ -z "${TMUX_SIDEBAR_ROWMAP:-}" ]; then
+    case "$pane" in
+        %[0-9]*) case "${pane#%}" in ''|*[!0-9]*) exit 0 ;; esac ;;
+        *) exit 0 ;;
+    esac
+fi
+ROWMAP="${TMUX_SIDEBAR_ROWMAP:-$HOME/.local/state/tmarchy/sidebar-rows/${pane#%}}"
+[ -f "$ROWMAP" ] || exit 0
+case "$y" in ''|*[!0-9]*) exit 0 ;; esac
 
-win="$(tmux list-windows -t "$sess" -F '#{window_id}' | sed -n "$((idx + 1))p")"
-[ -n "$win" ] && tmux select-window -t "$win"
+# Rows are 0-indexed (the pane is anchored top-left, so mouse_y IS the row).
+entry="$(sed -n "$((y + 1))p" "$ROWMAP" 2>/dev/null)"
+kind="${entry%% *}"
+arg="${entry#* }"
+[ "$arg" = "$entry" ] && arg=""
+
+# NOTHING REACHES A TMUX COMMAND LINE UNVALIDATED. The map is written by a plain
+# redirect once a second, so a read can catch a partial line; an id that does
+# not match its exact shape is dropped rather than passed on. Without this a
+# torn read could hand `select-window` a fragment.
+case "$kind:$arg" in
+win:@[0-9]*)
+    case "${arg#@}" in ''|*[!0-9]*) exit 0 ;; esac
+    tmux select-window -t "$arg" 2>/dev/null
+    ;;
+agent:%[0-9]*)
+    case "${arg#%}" in ''|*[!0-9]*) exit 0 ;; esac
+    # Both halves, because a pane in another window needs the window selected
+    # before the pane means anything on screen.
+    tmux select-window -t "$arg" 2>/dev/null
+    tmux select-pane -t "$arg" 2>/dev/null
+    ;;
+esac
+
+# ALWAYS 0. A click on a header, a blank line, a CHANGED row or a row whose
+# agent has since gone is not an error -- it is a click with nothing to do, and
+# tmux prints the exit status of a run-shell that fails.
+exit 0

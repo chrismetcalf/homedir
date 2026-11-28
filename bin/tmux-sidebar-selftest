@@ -54,6 +54,12 @@ gitq() { git -c user.email=selftest@invalid -c user.name=selftest \
               -c init.defaultBranch=main -c commit.gpgsign=false "$@"; }
 
 export TMUX_SIDEBAR_LIB=1
+# Sandboxed HERE, before the source: tmux-window-sidebar resolves $ROWMAP once
+# at source time, so exporting this later would leave every draw assertion
+# below writing to the live map under ~/.local/state. The suite that taught this
+# repo the lesson is tmarchy-theme-selftest, which carried one of its two
+# sandbox variables at three of five call sites and rewrote the real file.
+export TMUX_SIDEBAR_ROWMAP="$TMPROOT/rowmap"
 # shellcheck source=/dev/null
 . "$DIR/tmux-window-sidebar"
 
@@ -841,7 +847,7 @@ cat > "$SHIM/tmux" <<'SHIMEOF'
 [ -n "${SBTEST_CALLS:-}" ] && printf '%s\n' "$1" >> "$SBTEST_CALLS"
 case "$1" in
   display-message) printf '24 2 30 1 %s %s %s %s\n' "${SBTEST_AGENTS:-on}" "${SBTEST_CHANGED:-on}" "${SBTEST_MARKER:--}" "${SBTEST_ROWS:-}" ;;
-  list-windows)    printf '1 0 none 0 win-a\n' ;;
+  list-windows)    printf '1 0 @0 none 0 win-a\n' ;;
   list-panes)      printf '1 0 /nonexistent-path\n' ;;
 esac
 SHIMEOF
@@ -1159,7 +1165,10 @@ agent_rows "$AV" 1600 24 10
 # Alignment: a row wider than the pane wraps and shoves everything below it
 # down, which reads as a layout bug rather than an arithmetic one.
 WIDTHS=""
-for r in "${_AROWS[@]}"; do t="${r#*"$TAB"}"; WIDTHS="$WIDTHS${#t} "; done
+for r in "${_AROWS[@]}"; do
+    t="${r#*"$TAB"}"; t="${t#*"$TAB"}"; t="${t%%"$TAB"*}"
+    WIDTHS="$WIDTHS${#t} "
+done
 assert_eq "every row is exactly the pane width" "24 24 24 24 " "$WIDTHS"
 
 # The age is computed from the instant the state began, not read as a duration.
@@ -1220,7 +1229,7 @@ cat > "$SHIM2/tmux" <<'SHIM2EOF'
 [ -n "${SBTEST_CALLS:-}" ] && printf '%s\n' "$1" >> "$SBTEST_CALLS"
 case "$1" in
   display-message) printf '24 2 30 1 %s %s %s %s\n' "${SBTEST_AGENTS:-on}" "${SBTEST_CHANGED:-on}" "${SBTEST_MARKER:--}" "${SBTEST_ROWS:-}" ;;
-  list-windows)    printf '1 0 none 0 win-a\n' ;;
+  list-windows)    printf '1 0 @0 none 0 win-a\n' ;;
   list-panes)      printf '1 0 /nonexistent-path\n' ;;
 esac
 SHIM2EOF
@@ -1237,6 +1246,24 @@ chmod +x "$SHIM2/tmux"
     OUT=$(draw 2>/dev/null)
     case "$OUT" in *AGENTS*) pass "draw renders an AGENTS header" ;;
         *) fail "draw renders an AGENTS header" "AGENTS in output" "$OUT" ;; esac
+
+    # THE LOCKSTEP INVARIANT, end to end. Every painted row must have exactly
+    # one map entry: a row appended to `lines` and not to `rowmap` shifts the
+    # meaning of every click below it, which is silent and looks like the
+    # sidebar jumping to the wrong place at random.
+    NPAINT=$(printf '%s' "$OUT" | tr -cd '\n' | wc -c | tr -d ' ')
+    NMAP=$(wc -l < "$TMUX_SIDEBAR_ROWMAP" | tr -d ' ')
+    assert_eq "the map has one entry per painted row" "$NPAINT" "$NMAP"
+    # And it means the right things: the window row is row 2, and the agent
+    # rows carry pane ids. Asserted as VALUES -- a map full of "-" would
+    # satisfy any count-based check while making the whole sidebar inert.
+    assert_eq "the window row maps to its window id" "win @0" \
+        "$(sed -n '3p' "$TMUX_SIDEBAR_ROWMAP")"
+    case "$(/usr/bin/cat "$TMUX_SIDEBAR_ROWMAP")" in
+        *"agent "*) pass "and the agent rows map to panes" ;;
+        *) fail "and the agent rows map to panes" "an agent entry" \
+                "$(tr '\n' ';' < "$TMUX_SIDEBAR_ROWMAP")" ;;
+    esac
     case "$OUT" in *needy*) pass "draw renders an agent row" ;;
         *) fail "draw renders an agent row" "needy in output" "$OUT" ;; esac
     # The preference is a tmux option, and `off` is the only value that disables
@@ -1313,7 +1340,7 @@ cat > "$SHIM3/tmux" <<SHIM3EOF
 [ -n "\${SBTEST_CALLS:-}" ] && printf '%s\n' "\$1" >> "\$SBTEST_CALLS"
 case "\$1" in
   display-message) printf '24 2 30 1 %s %s %s %s\n' "\${SBTEST_AGENTS:-on}" "\${SBTEST_CHANGED:-on}" "\${SBTEST_MARKER:--}" "\${SBTEST_ROWS:-}" ;;
-  list-windows)    printf '1 0 none 0 win-a\n' ;;
+  list-windows)    printf '1 0 @0 none 0 win-a\n' ;;
   list-panes)      printf '1 0 %s\n' "$CHD" ;;
 esac
 SHIM3EOF
@@ -1377,6 +1404,192 @@ chmod +x "$SHIM3/tmux"
     exit "$FAILED"
 ) || FAILED=1
 rm -rf "$SHIM3"
+
+# --- agent rows: the wire format ----------------------------------------------
+# @agents-rows is produced by tmarchy/lib/scout.js and consumed here, so these
+# build the value with the REAL encoder rather than a hand-typed string: a
+# hand-typed fixture is how a producer and a consumer drift apart while both
+# their tests pass.
+AENC='
+const {encodeAgentRows} = require(process.argv[1])
+const rows = JSON.parse(process.argv[2])
+process.stdout.write(encodeAgentRows(rows, new Map(JSON.parse(process.argv[3]))))
+'
+aenc() { node -e "$AENC" "$DIR/../tmarchy/lib/scout.js" "$1" "${2:-[]}"; }
+
+if command -v node >/dev/null 2>&1; then
+    AV=$(aenc '[{"pane":"%17","state":"wait","windowId":"@3","since":1000,"detail":"Bash: rm -rf /x\nand more"},
+                {"pane":"%4","state":"busy","windowId":"@1","since":2000,"detail":"Edit: bin/x"},
+                {"pane":"%9","state":"idle","windowId":"@2","since":3000,"detail":""}]' \
+             '[["@3","alpha"],["@1","beta"],["@2","gamma"]]')
+    agent_rows "$AV" 9999 28 10
+    # Field 2 is the pane id. Asserted as a VALUE, not as "is non-empty": an
+    # empty field would still satisfy a presence check while making every row
+    # unclickable, which is exactly the bug being fixed.
+    R1="${_AROWS[0]}"; R1="${R1#*"$TAB"}"
+    assert_eq "a row carries its pane id for the click map" "%17" "${R1%%"$TAB"*}"
+
+    # The detail's newline must become a SPACE. Deleting control bytes welds
+    # `/x` and `and` into `/xand`, which reads as a different command -- the
+    # reason flattenDetail replaces rather than strips.
+    D1="${_AROWS[0]}"; D1="${D1##*"$TAB"}"
+    case "$D1" in
+        *"/x and more"*) pass "a newline in a detail becomes a space, not a weld" ;;
+        *) fail "a newline in a detail becomes a space, not a weld" "*/x and more*" "$D1" ;;
+    esac
+
+    # An idle agent offers no detail: scout writes stateReason "stop" for a
+    # finished one, and a second line reading "stop" costs a row to say nothing.
+    D3="${_AROWS[2]}"; D3="${D3##*"$TAB"}"
+    assert_eq "an idle row offers no detail line" "" "$D3"
+
+    # --- the spend rule -------------------------------------------------------
+    # Room for everything: 3 agents + 2 details + 2 header rows.
+    agent_section 5
+    assert_eq "with room to spare every detail is drawn" 7 "${#_SEC_LINES[@]}"
+    assert_eq "and the map has one entry per painted line" "${#_SEC_LINES[@]}" "${#_SEC_MAP[@]}"
+    # A detail line maps to the SAME pane as the row above it, so clicking
+    # either jumps to the same place.
+    assert_eq "a detail line maps to its own agent's pane" "agent %17" "${_SEC_MAP[3]}"
+
+    # Exactly enough for the agents and nothing more. THE INVARIANT: detail is
+    # what degrades, never an agent -- a sidebar that drops the waiting agent to
+    # show another agent's second line is worse than one with no detail at all.
+    agent_section 3
+    assert_eq "a tight budget keeps every agent" 5 "${#_SEC_LINES[@]}"
+    NAG=0
+    for _m in "${_SEC_MAP[@]}"; do case "$_m" in "agent "*) NAG=$((NAG + 1)) ;; esac; done
+    assert_eq "and all three are agents, no detail lines" 3 "$NAG"
+
+    # One line of slack: the FIRST agent gets the detail, because the rows
+    # arrive already sorted waiting-first.
+    agent_section 4
+    assert_eq "one spare line goes to the agent that needs you first" "agent %17" "${_SEC_MAP[3]}"
+
+    # The section never paints more than it was given (plus its own header).
+    agent_section 2
+    assert_eq "the section never exceeds its budget" 4 "${#_SEC_LINES[@]}"
+
+    # A detail line is subject to the same hazard as a row: one line wider than
+    # the pane wraps and shoves everything below it out of alignment. Asserted
+    # as an exact width on a detail built to overflow -- the first version of
+    # this ran over the legacy fixture, which carries no detail, so it was an
+    # absence check over an empty set and could not fail.
+    FS_A=$'\036'
+    LONG="busy${FS_A}1000${FS_A}%5${FS_A}win${FS_A}Bash: a detail far longer than any 24 column pane"
+    agent_rows "$LONG" 9999 24 10
+    DL="${_AROWS[0]##*"$TAB"}"
+    if [ "$UTF8_CTYPE" = "1" ]; then
+        assert_eq "a long detail line is truncated to the pane width" 24 "${#DL}"
+        case "$DL" in *…) pass "and says so with an ellipsis" ;;
+            *) fail "and says so with an ellipsis" "ends in …" "$DL" ;; esac
+    else
+        echo "  SKIP detail width (LC_CTYPE is not UTF-8)"
+    fi
+
+    # --- the legacy value -----------------------------------------------------
+    # @agents-rows is a tmux option that outlives the process that wrote it, so
+    # after an upgrade this reads one value written by the PREVIOUS tick. It
+    # must render rather than vanish; it simply cannot be clickable.
+    agent_rows "wait 1000 oldstyle" 9999 28 10
+    assert_eq "a legacy space-separated row still renders" 1 "${#_AROWS[@]}"
+    L1="${_AROWS[0]}"; L1="${L1#*"$TAB"}"
+    assert_eq "but has no pane id, so it is not clickable" "" "${L1%%"$TAB"*}"
+else
+    echo "  SKIP agent wire-format assertions (no node)"
+fi
+
+# --- the click handler --------------------------------------------------------
+# bin/tmux-sidebar-click is a separate program, so these run it for real with a
+# STUB tmux on PATH: the assertion is what it would have told tmux to do, which
+# is the only thing a caller can observe. A live `tmux select-window` here would
+# also move the developer's own windows.
+CLICKD="$TMPROOT/click"
+mkdir -p "$CLICKD/bin"
+cat > "$CLICKD/bin/tmux" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$TMUX_CALL_LOG"
+STUB
+chmod 755 "$CLICKD/bin/tmux"
+
+# Sandboxed, exported once: the real map lives under ~/.local/state and a suite
+# that wrote there would be rewriting the live sidebar's view of itself.
+export TMUX_SIDEBAR_ROWMAP="$CLICKD/rowmap"
+export TMUX_CALL_LOG="$CLICKD/calls"
+printf '%s\n' '-' '-' 'win @1' 'win @7' '-' '-' 'agent %17' 'agent %17' '-' > "$TMUX_SIDEBAR_ROWMAP"
+
+click() {
+    : > "$TMUX_CALL_LOG"
+    PATH="$CLICKD/bin:$PATH" "$DIR/tmux-sidebar-click" "$1" main '%2'
+    printf '%s' "$?" > "$CLICKD/rc"
+    tr '\n' ';' < "$TMUX_CALL_LOG"
+}
+
+assert_eq "a window row selects that window by id" "select-window -t @7;" "$(click 3)"
+# Both halves: a pane in another window needs its window selected first, or the
+# jump lands on a pane nobody is looking at.
+assert_eq "an agent row selects the window AND the pane" \
+    "select-window -t %17;select-pane -t %17;" "$(click 6)"
+assert_eq "a detail line jumps to the same pane as its row" \
+    "select-window -t %17;select-pane -t %17;" "$(click 7)"
+assert_eq "a header row does nothing" "" "$(click 0)"
+
+# THE REPORTED BUG. A click below the last mapped row used to run off the end of
+# `list-windows`, leaving `[ -n "$win" ]` as the exit status -- so tmux printed
+# `'tmux-sidebar-click 17 main' returned 1` in the status line on every click
+# past the window list. Both halves are asserted: no call, and exit 0.
+assert_eq "a click past the last row calls nothing" "" "$(click 17)"
+assert_eq "and exits 0 rather than reporting an error" "0" "$(cat "$CLICKD/rc")"
+
+# A torn read. The map is written by a plain redirect once a second, so a reader
+# can catch a partial line; an id that is not exactly @<digits> or %<digits> is
+# dropped rather than handed to tmux.
+printf '%s\n' 'win @1' 'win @' 'agent %' 'agent nonsense' > "$TMUX_SIDEBAR_ROWMAP"
+assert_eq "a truncated window id is not passed to tmux" "" "$(click 1)"
+assert_eq "a truncated pane id is not passed to tmux" "" "$(click 2)"
+assert_eq "a non-id argument is not passed to tmux" "" "$(click 3)"
+
+rm -f "$TMUX_SIDEBAR_ROWMAP"
+assert_eq "no map at all is not an error" "" "$(click 2)"
+assert_eq "and still exits 0" "0" "$(cat "$CLICKD/rc")"
+unset TMUX_SIDEBAR_ROWMAP TMUX_CALL_LOG
+
+# --- the wiring ---------------------------------------------------------------
+# Every assertion above calls agent_section directly. This is what proves draw()
+# actually uses it and writes the map -- the bin/tmux-goto `collect_rows` lesson,
+# where a unit-tested predicate sat behind a caller that ignored it.
+SRC=$(cat "$DIR/tmux-window-sidebar")
+case "$SRC" in
+    *'agent_section "$_BUDGET_A"'*) pass "draw() calls agent_section rather than re-inlining it" ;;
+    *) fail "draw() calls agent_section rather than re-inlining it" "a call in draw" "none" ;;
+esac
+# The binding must hand the handler a pane id, and it must do so with a format
+# tmux ACTUALLY HAS. `#{mouse_pane}` reads like the obvious choice and does not
+# exist -- tmux 3.6 has mouse_x, mouse_y, mouse_word and mouse_line -- so it
+# expands to empty, $ROWMAP resolves to the directory, and every click becomes a
+# silent no-op that looks exactly like a click with nothing to do. Asserted
+# against the live tmux rather than against a list of names kept here.
+CONF=$(/usr/bin/cat "$DIR/../.tmux.conf")
+case "$CONF" in
+    *'tmux-sidebar-click #{mouse_y} #{session_name} #{pane_id}"'*)
+        pass "the click binding passes a pane id" ;;
+    *) fail "the click binding passes a pane id" \
+            "tmux-sidebar-click ... #{pane_id}" "$(printf '%s\n' "$CONF" | grep sidebar-click)" ;;
+esac
+
+# The shimmed tmux in the draw assertions above prints a fixed line and ignores
+# the format string, so it cannot notice a field being dropped from it --
+# measured: removing #{window_id} from draw's list-windows broke nothing in this
+# suite. Structural, for the one field every window click depends on.
+case "$SRC" in
+    *'#{window_active} #{window_index} #{window_id} '*)
+        pass "draw asks list-windows for the window id" ;;
+    *) fail "draw asks list-windows for the window id" "#{window_id} in the format" "absent" ;;
+esac
+case "$SRC" in
+    *'printf '"'"'%s\n'"'"' "${rowmap[@]}" > "$ROWMAP"'*) pass "draw() writes the row map" ;;
+    *) fail "draw() writes the row map" "a write to \$ROWMAP" "none" ;;
+esac
 
 # --- bash 3.2 -----------------------------------------------------------------
 # This repo deploys to macOS boxes without Homebrew, where /usr/bin/env bash is

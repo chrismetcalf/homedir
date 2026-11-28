@@ -31,6 +31,10 @@ PANE="${TMUX_PANE:-}"
 # shellcheck source=lib/tmux-theme.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib/tmux-theme.sh"
 
+# What the last draw PUT ON EACH ROW, one line per row, so a click maps back to
+# a thing rather than to an arithmetic guess about the layout. Overridable so a
+# suite never writes to the live one.
+ROWMAP="${TMUX_SIDEBAR_ROWMAP:-$HOME/.local/state/tmarchy/sidebar-rows/${PANE#%}}"
 ESC=$'\033'
 RESET="${ESC}[0m"
 TAB=$'\t'
@@ -385,6 +389,10 @@ changed_rows() {
 # a new glyph here -- a font that lacks one draws a box, and a 24-column row is
 # a bad place to find that out.
 AGENT_RS=$'\037'
+# Fields within a row. A row now carries two fields that may contain spaces --
+# the label and the detail -- and the "last field may contain spaces" rule can
+# protect only one of them. tmarchy/lib/scout.js's AGENT_FS is the other half.
+AGENT_FS=$'\036'
 AGLYPH_WAIT='󰀦'
 AGLYPH_BUSY='󰔟'
 AGLYPH_DONE='󰄬'
@@ -410,20 +418,41 @@ agent_rows() {
     [ "$max" -gt 0 ] || return 0
 
     local rest="$val" row rem state ts label glyph age avail n=0
+    local apane detail dline dmax dtext
     while [ -n "$rest" ] && [ "$n" -lt "$max" ] && [ "$n" -lt "$AGENT_HARD_CAP" ]; do
         row="${rest%%"$AGENT_RS"*}"
         if [ "$row" = "$rest" ]; then rest=""; else rest="${rest#*"$AGENT_RS"}"; fi
         [ -n "$row" ] || continue
 
-        # state ts label, label LAST because it is the only field that may
-        # contain spaces. A row with fewer than three fields is skipped rather
-        # than rendered half-parsed: ${row#* } on a single token returns the
-        # token itself, so without these guards a malformed row would show its
-        # own state as its label.
-        state="${row%% *}"; [ "$state" = "$row" ] && continue
-        rem="${row#* }"
-        ts="${rem%% *}"; [ "$ts" = "$rem" ] && continue
-        label="${rem#* }"
+        # state FS ts FS pane FS label FS detail -- FIXED POSITIONS, which is
+        # what lets both the label and the detail contain spaces.
+        #
+        # The space-separated `state ts label` shape is still parsed, because
+        # @agents-rows is a tmux option that outlives the process that wrote it:
+        # after an upgrade this reads one value written by the previous tick. It
+        # yields no pane id, so such a row renders but is not clickable, which
+        # is strictly what the old format could support anyway.
+        apane=""; detail=""
+        if [ "${row#*"$AGENT_FS"}" != "$row" ]; then
+            state="${row%%"$AGENT_FS"*}"; rem="${row#*"$AGENT_FS"}"
+            ts="${rem%%"$AGENT_FS"*}";    rem="${rem#*"$AGENT_FS"}"
+            apane="${rem%%"$AGENT_FS"*}"; rem="${rem#*"$AGENT_FS"}"
+            if [ "${rem#*"$AGENT_FS"}" != "$rem" ]; then
+                label="${rem%%"$AGENT_FS"*}"; detail="${rem#*"$AGENT_FS"}"
+            else
+                label="$rem"
+            fi
+            [ -n "$state" ] || continue
+        else
+            # A row with fewer than three fields is skipped rather than rendered
+            # half-parsed: ${row#* } on a single token returns the token itself,
+            # so without these guards a malformed row would show its own state
+            # as its label.
+            state="${row%% *}"; [ "$state" = "$row" ] && continue
+            rem="${row#* }"
+            ts="${rem%% *}"; [ "$ts" = "$rem" ] && continue
+            label="${rem#* }"
+        fi
         [ -n "$label" ] || continue
 
         case "$state" in
@@ -461,8 +490,61 @@ agent_rows() {
         [ "$pad" -lt 0 ] && pad=0
         local spaces=""
         while [ "$pad" -gt 0 ]; do spaces="$spaces "; pad=$((pad - 1)); done
-        _AROWS+=("${state}${TAB} ${glyph} ${label}${spaces} ${age}")
+        # The detail is rendered HERE, where the width is, but whether it is
+        # drawn is the budget's call below: an agent must never be dropped to
+        # make room for another agent's second line.
+        dline=""
+        if [ -n "$detail" ]; then
+            dmax=$((w - 3)); [ "$dmax" -lt 3 ] && dmax=3
+            dtext="$detail"
+            [ "${#dtext}" -gt "$dmax" ] && dtext="${dtext:0:$((dmax - 1))}…"
+            dline="   ${dtext}"
+        fi
+        _AROWS+=("${state}${TAB}${apane}${TAB} ${glyph} ${label}${spaces} ${age}${TAB}${dline}")
         n=$((n + 1))
+    done
+}
+
+# _AROWS + a line budget -> the painted AGENTS section in _SEC_LINES and what
+# each of those lines MEANS in _SEC_MAP, index for index.
+#
+# Extracted from draw() so the spend rule below is reachable by a test with no
+# tmux server. It was inline, and the rule it encodes -- agents first, details
+# with the leftovers -- is the kind that keeps passing by eye while being wrong
+# at one specific pane height.
+#
+# AGENTS FIRST, DETAILS WITH WHAT IS LEFT: one line per agent is committed
+# before any second line is, so a tight pane loses detail rather than losing an
+# agent. Same instinct as the tail-first trim, and it is what makes it
+# impossible for this section to hide someone who is waiting on you.
+agent_section() {
+    local abudget="${1:-0}"
+    local nag slack i=0 agentrow astate atext adline apane col _ar
+    _SEC_LINES=(); _SEC_MAP=()
+    [ "$abudget" -gt 0 ] || return 0
+    [ "${#_AROWS[@]}" -gt 0 ] || return 0
+
+    _SEC_LINES+=(""); _SEC_MAP+=("-")
+    _SEC_LINES+=("${C_HEAD} AGENTS${RESET}"); _SEC_MAP+=("-")
+
+    nag="${#_AROWS[@]}"
+    [ "$nag" -gt "$abudget" ] && nag="$abudget"
+    slack=$((abudget - nag))
+    for agentrow in "${_AROWS[@]}"; do
+        [ "$i" -ge "$nag" ] && break
+        astate="${agentrow%%"$TAB"*}"; _ar="${agentrow#*"$TAB"}"
+        apane="${_ar%%"$TAB"*}";       _ar="${_ar#*"$TAB"}"
+        atext="${_ar%%"$TAB"*}"
+        adline="${_ar#*"$TAB"}"
+        [ "$adline" = "$atext" ] && adline=""
+        color_for "$astate"; col="$_ret"
+        _SEC_LINES+=("${col}${atext}${RESET}"); _SEC_MAP+=("agent ${apane}")
+        if [ -n "$adline" ] && [ "$slack" -gt 0 ]; then
+            _SEC_LINES+=("${C_IDLE}${adline}${RESET}")
+            _SEC_MAP+=("agent ${apane}")
+            slack=$((slack - 1))
+        fi
+        i=$((i + 1))
     done
 }
 
@@ -492,6 +574,9 @@ agent_rows() {
 #
 # Assigns _BUDGET_W, _BUDGET_A and _BUDGET_C; writes nothing to stdout.
 CHANGED_MIN=2
+# NOTE: `nagent` is the number of agent LINES wanted -- one per agent plus one
+# per detail line on offer -- not the number of agents. The quarter-pane cap has
+# always been a cap on rows the section draws, and a two-line row draws two.
 budget() {
     local h="${1:-0}" nwin="${2:-0}" nagent="${3:-0}" changed="${4:-1}"
     local cap wrows arows crows acap aavail used areserve
@@ -689,7 +774,7 @@ _ROWS=()
 START_EPOCH=$(date +%s 2>/dev/null) || START_EPOCH=0
 case "$START_EPOCH" in ''|*[!0-9]*) START_EPOCH=0 ;; esac
 
-cleanup() { printf '%s[?25h%s\n' "$ESC" "$RESET"; }
+cleanup() { printf '%s[?25h%s\n' "$ESC" "$RESET"; rm -f "$ROWMAP" 2>/dev/null; }
 
 lastW=""
 lastTheme=""
@@ -703,6 +788,7 @@ draw() {
 	local info W NP H ACTIVE theme namew active idx scout name col nm ln
 	local SBAGENTS SBCHANGED AROWS agentrow astate atext
 	local apath nrepo line subs tag tagpart row rec text
+	local wid rowmap _ar awant adetails
 	# Dimensions + pane count + height + active + theme marker. The marker
 	# (@theme-bg) is last so a value containing special characters won't disturb
 	# earlier fields. If we're the only pane left (the main shell exited),
@@ -807,7 +893,8 @@ draw() {
 	# spaces; `read -r active idx scout subs name` puts the rest of the line in
 	# `name`, so a window called "my long name" survives. Reordering these
 	# breaks that silently.
-	while read -r active idx scout subs name; do
+	local winids=()
+	while read -r active idx wid scout subs name; do
 		color_for "$scout"; col="$_ret"
 		tag=""
 		[ "$subs" != "0" ] && [ -n "$subs" ] && tag="+${subs}"
@@ -827,8 +914,9 @@ draw() {
 		else
 			winrows+=(" ${col}${idx}${RESET} ${C_NAME}${nm}${tagpart}${RESET}")
 		fi
+		winids+=("$wid")
 	done < <(tmux list-windows -t "$PANE" \
-		-F '#{window_active} #{window_index} #{?@scout-state,#{@scout-state},none} #{?@scout-subagents,#{@scout-subagents},0} #{window_name}' 2>/dev/null)
+		-F '#{window_active} #{window_index} #{window_id} #{?@scout-state,#{@scout-state},none} #{?@scout-subagents,#{@scout-subagents},0} #{window_name}' 2>/dev/null)
 
 	# Parsed BEFORE the budget, because the budget needs to know whether the
 	# section has any rows at all: an empty AGENTS must not charge CHANGED two
@@ -848,39 +936,44 @@ draw() {
 
 	local _chon=1
 	[ "$SBCHANGED" = "off" ] && _chon=0
-	budget "$H" "${#winrows[@]}" "${#_AROWS[@]}" "$_chon"
+	# One line per agent, plus one for each detail on offer. The budget caps the
+	# total; the emit loop below spends it on agents FIRST.
+	awant="${#_AROWS[@]}"; adetails=0
+	for agentrow in "${_AROWS[@]}"; do
+		_ar="${agentrow#*"$TAB"}"; _ar="${_ar#*"$TAB"}"
+		[ -n "${_ar#*"$TAB"}" ] && adetails=$((adetails + 1))
+	done
+	awant=$((awant + adetails))
+	budget "$H" "${#winrows[@]}" "$awant" "$_chon"
 
+	# `lines` is what gets painted; `rowmap` is what each painted row MEANS,
+	# one entry per line, written out below for bin/tmux-sidebar-click. The two
+	# are appended in lockstep -- a row pushed to one and not the other shifts
+	# every click after it, which is the whole class of bug this replaces.
 	local lines=()
-	lines+=("${C_HEAD} WINDOWS${RESET}")
-	lines+=("")
+	rowmap=()
+	lines+=("${C_HEAD} WINDOWS${RESET}"); rowmap+=("-")
+	lines+=(""); rowmap+=("-")
 	local i=0
 	for ln in "${winrows[@]}"; do
 		[ "$i" -ge "$_BUDGET_W" ] && break
-		lines+=("$ln"); i=$((i + 1))
+		lines+=("$ln"); rowmap+=("win ${winids[$i]}"); i=$((i + 1))
 	done
 
 	# AGENTS. The tick already sorted waiting first and longest-in-state, so a
 	# trim to fit drops from the TAIL and can never drop an agent that needs
 	# you -- which is why nothing is re-sorted here.
-	if [ "$_BUDGET_A" -gt 0 ] && [ "${#_AROWS[@]}" -gt 0 ]; then
-		lines+=("")
-		lines+=("${C_HEAD} AGENTS${RESET}")
-		i=0
-		for agentrow in "${_AROWS[@]}"; do
-			[ "$i" -ge "$_BUDGET_A" ] && break
-			astate="${agentrow%%"$TAB"*}"
-			atext="${agentrow#*"$TAB"}"
-			color_for "$astate"; col="$_ret"
-			lines+=("${col}${atext}${RESET}")
-			i=$((i + 1))
-		done
+	agent_section "$_BUDGET_A"
+	if [ "${#_SEC_LINES[@]}" -gt 0 ]; then
+		lines+=("${_SEC_LINES[@]}")
+		rowmap+=("${_SEC_MAP[@]}")
 	fi
 
 	if [ "$_BUDGET_C" -gt 0 ] && [ -n "$CHANGED_CACHE" ]; then
 		changed_rows "$CHANGED_CACHE" "$NOW_TS" "$W" "$_BUDGET_C"
 		if [ "${#_ROWS[@]}" -gt 0 ]; then
-			lines+=("")
-			lines+=("${C_HEAD} CHANGED${RESET}")
+			lines+=(""); rowmap+=("-")
+			lines+=("${C_HEAD} CHANGED${RESET}"); rowmap+=("-")
 			for row in "${_ROWS[@]}"; do
 				rec="${row%%"$TAB"*}"
 				text="${row#*"$TAB"}"
@@ -890,6 +983,12 @@ draw() {
 					recent) lines+=("${C_NAME}${text}${RESET}") ;;
 					*)      lines+=("${C_IDLE}${text}${RESET}") ;;
 				esac
+				# A changed row is deliberately NOT clickable yet: what a click
+				# should mean there -- insert the path, open the file -- is an
+				# open question (docs/superpowers/specs/2026-09-29-changed-files
+				# -design.md), and a row that jumps somewhere surprising is
+				# worse than one that does nothing.
+				rowmap+=("-")
 			done
 		fi
 	fi
@@ -905,10 +1004,20 @@ draw() {
 		printf '%s%s[K\r\n' "$ln" "$ESC"
 	done
 	printf '%s[J' "$ESC"
+
+	# A plain redirect, so recording the layout costs no fork. Not written
+	# atomically on purpose: a torn read can only yield a short file or a
+	# partial line, and the click handler validates every id it reads, so the
+	# worst case is a click that does nothing rather than one that jumps
+	# somewhere wrong.
+	printf '%s\n' "${rowmap[@]}" > "$ROWMAP" 2>/dev/null || :
 }
 
 if [ "${TMUX_SIDEBAR_LIB:-}" != "1" ]; then
 	trap cleanup EXIT INT TERM
+	# Once, not per draw. 0700 because the umask here is 002 and this records
+	# the window names and working directories of every pane.
+	mkdir -p "${ROWMAP%/*}" 2>/dev/null && chmod 700 "${ROWMAP%/*}" 2>/dev/null
 	printf '%s[?25l' "$ESC" # hide cursor
 
 	# Redraw promptly on resize: a no-op WINCH trap interrupts the wait below so the
