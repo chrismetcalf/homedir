@@ -142,7 +142,10 @@ static void ageText(long s, char *out, size_t n) {
 // Returns false on ANY failure without touching the agent array, so a failed
 // poll keeps the last good frame on screen rather than blanking it.
 static bool fetchRoster() {
-  if (WiFi.status() != WL_CONNECTED) return false;
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.printf("[fetch] skipped: wifi status %d\n", WiFi.status());
+    return false;
+  }
 
   char url[160];
   snprintf(url, sizeof(url), "http://%s:%d/agents", DASH_HOST, DASH_PORT);
@@ -153,12 +156,17 @@ static bool fetchRoster() {
   http.addHeader("Authorization", "Bearer " DASH_TOKEN);
 
   int code = http.GET();
-  if (code != 200) { http.end(); return false; }
+  if (code != 200) {
+    Serial.printf("[fetch] %s -> HTTP %d (%s)\n", url, code,
+                  http.errorToString(code).c_str());
+    http.end();
+    return false;
+  }
 
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, http.getStream());
   http.end();
-  if (err) return false;
+  if (err) { Serial.printf("[fetch] bad json: %s\n", err.c_str()); return false; }
 
   JsonObject p = doc["palette"];
   if (!p.isNull()) {
@@ -184,7 +192,7 @@ static bool fetchRoster() {
   sourceAge = doc["source_age"].isNull() ? -1 : (long)(doc["source_age"] | 0);
 
   nAgents = 0;
-  for (JsonObject a : doc["agents"].as<JsonArray>()) {
+  for (JsonObject a : doc["agents"].as<JsonArray>()) {  // NOLINT
     if (nAgents >= MAX_AGENTS) break;
     Agent &g = agents[nAgents];
     snprintf(g.state, sizeof(g.state), "%s", a["state"] | "idle");
@@ -194,6 +202,8 @@ static bool fetchRoster() {
     g.seconds = a["seconds"].isNull() ? -1 : (long)(a["seconds"] | 0);
     nAgents++;
   }
+  Serial.printf("[fetch] ok: %d agents, %d waiting, source_age %lds\n",
+                nAgents, cWait, sourceAge);
   return true;
 }
 
@@ -423,6 +433,9 @@ static void splash(const char *msg) {
 
 void setup() {
   Serial.begin(115200);
+  delay(200);                    // let the USB-serial bridge settle
+  Serial.printf("\n[boot] tmarchy-dashboard %s -> http://%s:%d/agents\n",
+                FW_VERSION, DASH_HOST, DASH_PORT);
   defaultPalette();
 
   tft.init();
@@ -448,8 +461,48 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
+  // The disconnect REASON is the only thing that distinguishes a wrong
+  // password from an SSID that was never seen, and WiFi.status() collapses
+  // both to 6 (WL_DISCONNECTED). 15 = 4-way handshake timeout, which in
+  // practice means the passphrase is wrong; 201 = no AP found; 2/8 = the AP
+  // dropped us after associating.
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
+    Serial.printf("[wifi] disconnected, reason %d%s\n",
+      info.wifi_sta_disconnected.reason,
+      info.wifi_sta_disconnected.reason == 15 ? "  (wrong passphrase)" :
+      info.wifi_sta_disconnected.reason == 201 ? "  (no AP with that SSID)" :
+      info.wifi_sta_disconnected.reason == 205 ? "  (connection failed)" : "");
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+
+  Serial.printf("[wifi] joining \"%s\" (%d chars of passphrase)\n",
+                WIFI_SSID, (int)strlen(WIFI_PASSWORD));
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   for (int i = 0; i < 60 && WiFi.status() != WL_CONNECTED; i++) delay(250);
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("[wifi] ok: ip %s  rssi %d dBm  gw %s\n",
+                  WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+                  WiFi.gatewayIP().toString().c_str());
+  } else {
+    // WL_NO_SSID_AVAIL=1 means the network was not seen at all;
+    // WL_CONNECT_FAILED=4 is almost always a wrong password.
+    // 6 is WL_DISCONNECTED, which the first run hit: it means "not associated"
+    // and says nothing about why. The reason code above is what answers that.
+    Serial.printf("[wifi] FAILED, status %d (1=no such ssid, 4=auth failed, "
+                  "6=disconnected: see the reason code above)\n", WiFi.status());
+    WiFi.disconnect(false, false);     // a scan cannot run mid-association
+    int n = WiFi.scanNetworks();
+    if (n < 0) {
+      Serial.printf("[wifi] scan unavailable (%d); cannot list what this radio sees\n", n);
+      n = 0;
+    } else {
+      Serial.printf("[wifi] %d networks visible to THIS radio:\n", n);
+    }
+    for (int i = 0; i < n && i < 12; i++) {
+      Serial.printf("       %-24s ch%-3d %4d dBm %s\n", WiFi.SSID(i).c_str(),
+                    WiFi.channel(i), WiFi.RSSI(i),
+                    WiFi.SSID(i) == WIFI_SSID ? "  <-- the one we want" : "");
+    }
+  }
 
   // Held during boot: redo the per-unit calibration. Checked AFTER wifi so a
   // finger resting on the panel at power-on does not trigger it.
