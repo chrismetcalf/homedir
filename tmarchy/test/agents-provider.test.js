@@ -291,3 +291,26 @@ test('tmarchy own type icons obey the same width rule', () => {
       `TYPE_ICONS.${type} is not one column`)
   }
 })
+
+// --- the optional `since` ---------------------------------------------------
+// Added 2026-11-28: provider rows showed "-" for their age because the schema
+// had no time field at all. The producer is the only thing that knows when an
+// otto goal started waiting, so it may now say.
+test('a sane since is accepted and carried through', () => {
+  const t = Date.now() - 60000
+  const a = agents.normaliseAgent({ key: 'goal:x', label: 'x', state: 'wait', since: t }, 'otto')
+  assert.strictEqual(a.since, t, 'a past instant must survive normalisation')
+})
+
+test('a FUTURE since is rejected, because it renders as a negative age', () => {
+  const a = agents.normaliseAgent(
+    { key: 'goal:x', label: 'x', state: 'wait', since: Date.now() + 3600000 }, 'otto')
+  assert.strictEqual(a.since, null, 'a clock-skewed producer must not make a row count backwards')
+})
+
+test('a zero or missing since is null, not 1970', () => {
+  for (const v of [0, -1, null, undefined, 'yesterday', NaN]) {
+    const a = agents.normaliseAgent({ key: 'goal:x', label: 'x', state: 'wait', since: v }, 'otto')
+    assert.strictEqual(a.since, null, `since=${JSON.stringify(v)} must normalise to null`)
+  }
+})

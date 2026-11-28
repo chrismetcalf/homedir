@@ -59,13 +59,14 @@ function mergeRoster({ panes = [], providers = [], windowNames = new Map(), now 
     out.push({
       id: a.key,
       state: a.state,
-      // Providers carry no timestamp, and one is NOT invented here. An age
-      // this file made up would be indistinguishable from a measured one --
-      // the same reasoning that kept lastToolError off the sidebar. The
-      // comparator already sorts a null age last within its state group, so
-      // "we do not know" never outranks "has waited eight minutes".
-      since: null,
-      seconds: null,
+      // A producer MAY supply the instant the agent entered this state; it is
+      // the only thing that knows. When it does not, the age stays null and
+      // the row shows "-" -- an age invented here would be indistinguishable
+      // from a measured one, which is the reasoning that kept lastToolError
+      // off the sidebar. compareAgents sorts a null age last within its state
+      // group, so "we do not know" never outranks "has waited eight minutes".
+      since: a.since || null,
+      seconds: a.since ? Math.max(0, Math.floor((now - a.since) / 1000)) : null,
       label: flattenDetail(a.label),
       detail: '',
       pane: a.pane || null,

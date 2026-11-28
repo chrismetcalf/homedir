@@ -158,10 +158,18 @@ function normaliseAgent(raw, producer) {
   const agentType = typeof raw.agentType === 'string' && TYPE_RE.test(raw.agentType)
     ? raw.agentType : null
 
+  // OPTIONAL epoch-ms instant the agent entered this state. Without it a
+  // provider row shows "-" for its age, which is honest but useless -- the
+  // producer is the only thing that knows when an otto goal started waiting.
+  // Rejected rather than trusted when it is not a sane past instant: a future
+  // timestamp renders as a negative age, and a zero renders as 1970.
+  const since = Number.isFinite(raw.since) && raw.since > 0
+    && raw.since <= Date.now() + FUTURE_SKEW_MS ? raw.since : null
+
   return {
     // Prefixed here rather than trusted from the file -- see rule 3.
     key: `${producer}:${raw.key}`,
-    label, state: raw.state, subagents, pane, agentType, producer,
+    label, state: raw.state, subagents, pane, agentType, producer, since,
     icon: normaliseIcon(raw.icon),
   }
 }

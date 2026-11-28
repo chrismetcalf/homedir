@@ -22,6 +22,9 @@ const HEAD = 38, FOOT = 27                 // header / footer band heights
 const BODY_Y = HEAD + 2, BODY_H = H - FOOT - BODY_Y
 const ROW1 = 18                            // every row is ONE line
 const BAR = 4, PAD = 9                     // state stripe width, text inset
+const PIP_X = BAR + 5, PIP_R = 2           // the provider pip, in its own gutter
+const LABEL_X = BAR + PAD + 5              // the SAME x for every label
+const LBL_CHARS = 20                       // to the age field's left edge
 const DETAIL_COLS = 30                     // server truncates to this
 
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -66,10 +69,11 @@ function render({ clock, counts, rows, footer, overlay, dimBody }) {
   let y = BODY_Y
   for (const r of fit) {
     g.push(rect(0, y + 1, BAR, ROW1 - 2, C[r.state]))
-    // A provider agent -- an otto goal or container -- gets a pip rather than a
-    // glyph: the device's font is ASCII and cannot draw the producer's robot.
-    if (r.producer) g.push(`<circle cx="${BAR + 4}" cy="${y + 9}" r="2" fill="${C[r.state]}"/>`)
-    g.push(t(BAR + PAD + (r.producer ? 5 : 0), y + 13, r.label, { fill: C.fg, size: 13 }))
+    // The pip gets its OWN COLUMN and every label starts at LABEL_X, pip or
+    // not. Offsetting the text instead indented provider rows past the others
+    // and made the list look ragged.
+    if (r.producer) g.push(`<circle cx="${PIP_X}" cy="${y + ROW1 / 2}" r="${PIP_R}" fill="${C[r.state]}"/>`)
+    g.push(t(LABEL_X, y + 13, trunc(r.label, LBL_CHARS), { fill: C.fg, size: 13 }))
     g.push(t(W - PAD, y + 13, r.age, { fill: C[r.state], size: 12, anchor: 'end' }))
     y += ROW1
   }

@@ -16,6 +16,8 @@ const { currentContext, allWindows, allPanes, hasContext } = require('../lib/con
 const { sshHostUnder } = require('../segments.d/remote')
 const { renamePlan, planToOps } = require('../lib/ssh-name')
 const { scoutStates, scoutSubagents, scoutRows, encodeAgentRows } = require('../lib/scout')
+const { mergeRoster } = require('../lib/roster')
+const { readProviders } = require('../lib/agents')
 const { tmux } = require('../lib/tmux')
 const { decodeState, announcePlan, statusLineTtys } = require('../lib/alerts')
 
@@ -196,15 +198,30 @@ function main() {
   //
   // SINGLE LINE, deliberately. A consumer reads it out of `tmux show -g`
   // output, which is line-based, so a newline in the value would put half a row
-  // where the next option should be. Rows are separated by US (0x1f) and the
-  // label is LAST within a row, space-separated -- the sidebar's existing
-  // `read -r active idx scout subs name` convention, because the label is the
-  // only field that may contain spaces. Control bytes are stripped from the
-  // label, which is what makes the separator unambiguous AND keeps an escape
-  // sequence in a window name from being executed by the terminal the sidebar
-  // writes to (the bin/tmux-files lesson).
-  const rows = scoutRows()
-  if (rows) {
+  // where the next option should be. Rows are separated by US (0x1f); WITHIN a
+  // row the five fields -- state, ts, pane, label, detail -- are separated by RS
+  // (0x1e) and are POSITIONAL. That separator is what lets BOTH the label and
+  // the detail contain spaces: the v1 format was space-separated with the label
+  // last, which worked only while exactly one field could be spacey, and the
+  // detail line made that two. Control bytes are stripped from label and detail,
+  // which is what keeps every separator unambiguous AND keeps an escape sequence
+  // in a window name or a tool argument from being executed by the terminal the
+  // sidebar writes to (the bin/tmux-files lesson).
+  //
+  // The sidebar still parses the v1 shape, because this option OUTLIVES the
+  // process that wrote it: after an upgrade the first draw reads the previous
+  // tick's value.
+  // The MERGED roster, not scout's panes alone. The drop directory
+  // (agents.d/*.json) holds agents with no tmux pane -- otto's goals and
+  // containers -- and until now only the screensaver and tmarchy-dashboard
+  // read it, so the sidebar listed seven agents while the display listed
+  // twelve. readProviders never throws; the try is for a require-time or
+  // permission failure, because one bad producer must not blank the section.
+  const panes = scoutRows()
+  if (panes) {
+    let providers = []
+    try { providers = readProviders() } catch { providers = [] }
+    const rows = mergeRoster({ panes, providers, windowNames })
     ops.push({ scope: 'global', name: '@agents-rows', value: encodeAgentRows(rows, windowNames) || null })
   }
 

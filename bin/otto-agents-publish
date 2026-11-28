@@ -116,6 +116,20 @@ function realtimeState(status) {
   return status.busy || pooled ? 'busy' : 'idle'
 }
 
+// When this lane entered the state we are about to report. A `busy` lane has
+// been busy since its current turn began; a `wait` or `idle` lane has been so
+// since its last turn ENDED, which for a goal is the moment it started waiting
+// on a human. Falling back to the supervisor's own start keeps a lane that has
+// never taken a turn from reporting no age at all.
+function laneSince(sup, state) {
+  if (!sup) return null
+  if (state === 'busy' && sup.currentTurn && Number.isFinite(sup.currentTurn.startedAt)) {
+    return sup.currentTurn.startedAt
+  }
+  if (sup.lastTurn && Number.isFinite(sup.lastTurn.endedAt)) return sup.lastTurn.endedAt
+  return Number.isFinite(sup.startedAt) ? sup.startedAt : null
+}
+
 // --- reading otto -----------------------------------------------------------
 
 function ottoLibs() {
@@ -147,6 +161,7 @@ async function collect(libs) {
       const state = goalState(lane)
       if (!state) continue
       out.push({
+        since: laneSince(lane.sup, state),
         key: agentKey('goal', lane.slug),
         label: `${ICON_REALTIME} ${shortLabel(lane.slug)}`,
         state,
@@ -163,6 +178,7 @@ async function collect(libs) {
       const state = realtimeState(status)
       if (!state) continue
       out.push({
+        since: laneSince(status, state),
         key: agentKey('rt', lane),
         label: `${ICON_REALTIME} ${lane}`,
         state,

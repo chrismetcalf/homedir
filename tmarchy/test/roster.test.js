@@ -107,3 +107,15 @@ test('liveRoster reads scoutRows() as an ARRAY, not as an object with .rows', ()
   assert.ok(/scoutRows\(\)\s*\|\|\s*\[\]/.test(src),
     'scoutRows() returns the rows array; reading .rows off it yields a silently EMPTY roster')
 })
+
+test('a provider that reports when it entered the state gets a real age', () => {
+  const got = mergeRoster({ providers: [prov({ since: 40000 })], now: 100000 })
+  assert.strictEqual(got[0].since, 40000, 'the provider instant must reach the row')
+  assert.strictEqual(got[0].seconds, 60, 'and the age must be derived from it, not invented')
+})
+
+test('a provider that reports nothing still shows no age at all', () => {
+  const got = mergeRoster({ providers: [prov()], now: 100000 })
+  assert.strictEqual(got[0].seconds, null,
+    'an absent timestamp must stay absent; "0s" would read as a measurement')
+})

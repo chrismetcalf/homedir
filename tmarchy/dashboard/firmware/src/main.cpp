@@ -39,6 +39,20 @@
 #define BAR     4          // the state stripe
 #define PAD     9          // text inset
 
+// The provider pip gets its OWN COLUMN, and every label starts at LABEL_X
+// whether or not the row has a pip. Offsetting the text by the pip's width
+// instead indented provider rows past the others, which made the list look
+// ragged -- the marker should sit in a gutter, not push the name sideways.
+#define PIP_X   (BAR + 5)          // 9: centre of the pip
+#define PIP_R   2
+#define LABEL_X (BAR + PAD + 5)    // 18: the SAME for every row
+
+// Width, derived rather than guessed. The age field is right-aligned at
+// SCR_W - PAD and AGE_CHARS wide, so the label may run to its left edge less a
+// space. At 8px per character that is (191 - 8 - LABEL_X) / 8 = 20. The old 23
+// put the longest labels under the age.
+#define LBL_CHARS 20
+
 #define MAX_AGENTS 14   // BODY_H / ROW1 = 14 single-line rows
 #define COLS       31      // DETAIL_COLS (30) + NUL
 #define POLL_MS          2000
@@ -123,7 +137,6 @@ static int rowsDrawn = 0;
 //  2. Each row, and each band, carries a signature of what it last drew. An
 //     unchanged row is not touched at all -- and because ages are coarse
 //     ("3m" holds for a minute) most rows are unchanged between polls.
-#define LBL_CHARS 23
 #define AGE_CHARS  5
 #define DET_CHARS 29
 static char prevRowSig[MAX_AGENTS][72];
@@ -442,9 +455,13 @@ static void drawBody(bool dimmed, bool force) {
       // Marks an agent with no tmux pane -- an otto goal or container. Drawn
       // rather than lettered, because font 2 is ASCII and the nerd-font robot
       // the producer puts in the label cannot render here at all.
-      if (agents[i].provider) tft.fillCircle(BAR + 4, y + 8, 2, dimmed ? pal.border : col);
-      drawPadded(BAR + PAD + (agents[i].provider ? 5 : 0), y + 2, agents[i].label,
-                 LBL_CHARS - (agents[i].provider ? 1 : 0), label, pal.bg);
+      // Clear the gutter every time, then draw the pip when there is one, so a
+      // row that stops being a provider does not keep a stale dot.
+      tft.fillRect(BAR, y + 1, LABEL_X - BAR, ROW1 - 2, pal.bg);
+      if (agents[i].provider) {
+        tft.fillCircle(PIP_X, y + ROW1 / 2, PIP_R, dimmed ? pal.border : col);
+      }
+      drawPadded(LABEL_X, y + 2, agents[i].label, LBL_CHARS, label, pal.bg);
       drawPaddedRight(SCR_W - PAD - AGE_CHARS * 8, y + 2, age, AGE_CHARS,
                       dimmed ? pal.border : col, pal.bg);
     }

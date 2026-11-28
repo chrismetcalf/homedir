@@ -537,7 +537,10 @@ function encodeAgentRows(rows, windowNames) {
     .slice()
     .sort(compareAgents)
     .map((r) => {
-      const raw = names.get(r.windowId) || r.pane || ''
+      // A row that already carries a label wins: roster rows are labelled by
+      // the merge (a provider agent has no windowId and no pane, so there is
+      // nothing here to resolve one from), while scout's pane rows are not.
+      const raw = r.label || names.get(r.windowId) || r.pane || ''
       /* eslint-disable-next-line no-control-regex */
       const label = String(raw).replace(/[\x00-\x1f\x7f]/g, '').trim() || String(r.pane || '?')
       const ts = r.since ? Math.floor(r.since / 1000) : 0

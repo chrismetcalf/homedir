@@ -8,4 +8,4 @@
 // The device compares this against the server's X-Latest-FW and pulls
 // /firmware/cyd.bin when they differ, so the two must move together --
 // which is why the flash tool writes <image>.version from THIS file.
-#define FW_VERSION "0.1.3"
+#define FW_VERSION "0.1.4"

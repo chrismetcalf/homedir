@@ -640,3 +640,36 @@ test('computeScoutStates gives paneRows the UNIONED sessions, not just the activ
   assert.ok(/idleAgentSessions\(cached\.status\.sessions/.test(body),
     'and the union must actually be computed from the status file')
 })
+
+// --- the sidebar gets the MERGED roster -------------------------------------
+// The drop directory holds agents with no tmux pane. Until the tick merged
+// them, the sidebar listed 7 agents while the CYD display listed 12.
+const { encodeAgentRows: encodeRows, AGENT_RS: RS, AGENT_FS: FS } = require('../lib/scout')
+
+test('a row that already carries a label keeps it, pane or no pane', () => {
+  const out = encodeRows([{ state: 'wait', since: 0, pane: null, label: 'gift-scout', detail: '' }],
+    new Map())
+  assert.strictEqual(out.split(RS)[0].split(FS)[3], 'gift-scout',
+    'a provider agent has no windowId and no pane, so its label is the only name it has')
+})
+
+test('a pane row with no label still resolves one from the window names', () => {
+  const out = encodeRows([{ state: 'busy', since: 1, pane: '%4', windowId: '@2', detail: '' }],
+    new Map([['@2', 'homedir']]))
+  assert.strictEqual(out.split(RS)[0].split(FS)[3], 'homedir',
+    'honouring a pre-resolved label must not break the rows that have none')
+})
+
+test('a labelled row still falls back when the label is empty', () => {
+  const out = encodeRows([{ state: 'idle', since: 1, pane: '%9', label: '', detail: '' }], new Map())
+  assert.strictEqual(out.split(RS)[0].split(FS)[3], '%9',
+    'an empty label must not win over the pane id and leave the row nameless')
+})
+
+test('the ticker publishes the MERGED roster, not scout panes alone', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'bin', 'tmarchy-tick'), 'utf8')
+  assert.ok(/mergeRoster\(\{\s*panes/.test(src),
+    'the tick must merge providers, or the sidebar lists fewer agents than the display')
+  assert.ok(/readProviders\(\)/.test(src),
+    'and it must actually read the drop directory to have anything to merge')
+})
