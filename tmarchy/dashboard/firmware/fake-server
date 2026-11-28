@@ -1,0 +1,117 @@
+#!/usr/bin/env node
+// fake-server -- serves fixed rosters so a display can be driven through every
+// state in seconds instead of waiting days for one to occur. Each scene is a
+// case the firmware has to get right:
+//
+//   waiting    two waiting agents, the case the device exists for
+//   quiet      nobody waiting; busy rows take the slack for detail lines
+//   overflow   fourteen agents, so "+N more" is exercised
+//   frozen     source_age 3600 -- the LINK is fine, scout is not
+//   long       over-long label and detail, proving truncation is server work
+//   utf8       multi-byte window names and a nerd-font glyph
+//   theme      a different palette, proving nothing is compiled in
+//   empty      no agents at all; must be a designed state, not a blank screen
+//   providers  an ageless provider agent beside a pane agent
+//
+//   ./fake-server                 # :8788, scene from ?scene=
+//   ./fake-server --die-after 5   # answers 5 requests then goes SILENT, which
+//                                 # is how the NO LINK path gets tested
+//
+// It speaks the same contract as tmarchy-dashboard, token included, so the
+// firmware needs no build flag to talk to it -- only a different host.
+const http = require('http')
+
+const PORT = parseInt(process.env.FAKE_PORT || '8788', 10)
+const dieAfter = (() => {
+  const i = process.argv.indexOf('--die-after')
+  return i > 0 ? parseInt(process.argv[i + 1], 10) : Infinity
+})()
+
+const PAL = {
+  bg: '#1a1b26', fg: '#c0caf5', dim: '#565f89', border: '#3b4261',
+  accent: '#7aa2f7', wait: '#f7768e', busy: '#e0af68', done: '#9ece6a', idle: '#565f89',
+}
+// Deliberately nothing like tokyo-night: if the device still draws blue and
+// red under this scene, it is ignoring the served palette.
+const GRUV = {
+  bg: '#282828', fg: '#ebdbb2', dim: '#928374', border: '#504945',
+  accent: '#83a598', wait: '#fb4934', busy: '#fabd2f', done: '#b8bb26', idle: '#928374',
+}
+
+const a = (state, label, seconds, detail = '', producer = null) =>
+  ({ state, seconds, label, detail, pane: producer ? null : '%1', producer })
+
+const many = () => {
+  const out = []
+  for (let i = 0; i < 4; i++) out.push(a('wait', `agent-${i}`, 60 * (i + 1), `Bash: step ${i}`))
+  for (let i = 0; i < 4; i++) out.push(a('busy', `worker-${i}`, 30 + i, `Read: file-${i}.js`))
+  for (let i = 0; i < 6; i++) out.push(a('idle', `quiet-${i}`, 3600 * (i + 1)))
+  return out
+}
+
+const SCENES = {
+  waiting: { source_age: 2, palette: PAL, agents: [
+    a('wait', 'homedir', 184, 'Bash: npm test -- --watch'),
+    a('wait', 'otto', 12, 'Edit: relay-governor.mjs'),
+    a('busy', 'sylvies', 45, 'Read: scout.js'),
+    a('idle', 'config', 32400), a('idle', 'Metcalf', 79200), a('idle', 'Metcalf', 79200)] },
+  quiet: { source_age: 3, palette: PAL, agents: [
+    a('busy', 'homedir', 61, 'Bash: git log --oneline'),
+    a('busy', 'ai-host-mgmt', 20, 'Grep: cardputer-bridge'),
+    a('done', 'otto', 240), a('idle', 'config', 32400), a('idle', 'Metcalf', 79200)] },
+  overflow: { source_age: 1, palette: PAL, agents: many() },
+  frozen: { source_age: 3600, palette: PAL, agents: [a('idle', 'homedir', 3600)] },
+  long: { source_age: 2, palette: PAL, agents: [
+    a('wait', 'a-very-long-window-name-indeed-yes', 90,
+      'Bash: timeout 200 bin/some-really-long-command --with --flags')] },
+  utf8: { source_age: 2, palette: PAL, agents: [
+    a('wait', 'óäü-café-テスト', 45, 'Edit: über.js')] },
+  theme: { source_age: 2, palette: GRUV, agents: [
+    a('wait', 'homedir', 184, 'Bash: npm test'), a('busy', 'otto', 20, 'Read: x.js')] },
+  empty: { source_age: null, palette: PAL, agents: [] },
+  providers: { source_age: 2, palette: PAL, agents: [
+    a('wait', 'goal-hf-manpack', null, '', 'otto'),
+    a('busy', 'homedir', 30, 'Bash: make')] },
+}
+
+// The server truncates; so must this, or `long` would test the firmware's
+// tolerance rather than its rendering of an already-cut string.
+const DETAIL_COLS = 30
+const cut = (s) => (String(s || '').length <= DETAIL_COLS
+  ? String(s || '')
+  : String(s).slice(0, DETAIL_COLS - 1) + '…')
+
+let served = 0
+http.createServer((req, res) => {
+  // Go SILENT rather than answering 500: a device must be driven into NO LINK
+  // by the ABSENCE of an answer, which is what a dead server really looks like.
+  // A 500 would exercise an error path the real service never takes.
+  if (++served > dieAfter) { req.socket.destroy(); return }
+
+  const u = new URL(req.url, 'http://x')
+  const scene = SCENES[u.searchParams.get('scene') || 'waiting'] || SCENES.waiting
+
+  const counts = { wait: 0, busy: 0, done: 0, idle: 0, hidden: 0 }
+  for (const x of scene.agents) counts[x.state]++
+  const shown = scene.agents.slice(0, 24)
+  counts.hidden = scene.agents.length - shown.length
+
+  const body = JSON.stringify({
+    generated_at: Math.floor(Date.now() / 1000),
+    source_age: scene.source_age,
+    counts,
+    palette: scene.palette,
+    agents: shown.map((x) => Object.assign({}, x, { label: cut(x.label), detail: cut(x.detail) })),
+  })
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+    'x-latest-fw': process.env.FAKE_FW || '0.1.0',
+    'x-fw-md5': '0'.repeat(32),
+    'x-roster-computations': String(served),
+  })
+  res.end(body)
+}).listen(PORT, () => process.stdout.write(
+  `fake-server on :${PORT}\n  scenes: ${Object.keys(SCENES).join(' ')}\n` +
+  `  die-after: ${dieAfter}\n  try: curl -s localhost:${PORT}/agents?scene=overflow\n`))
