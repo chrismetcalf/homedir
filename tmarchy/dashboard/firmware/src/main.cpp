@@ -24,6 +24,7 @@
 #include <ArduinoJson.h>
 #include <TFT_eSPI.h>
 #include "secrets.h"
+#include "version.h"
 #include <Preferences.h>
 #include <Update.h>
 
@@ -67,7 +68,11 @@
 #define BL_CHANNEL   0
 #define BL_FULL    255
 #define BL_DIM      18
-#define IDLE_MS 120000        // dim after two minutes of no touch
+// 0 disables dimming entirely, which is the default: this is a status display
+// whose whole job is to be readable at a glance from across the room, and a
+// screen that has dimmed itself is one you have to walk over and touch before
+// it can tell you anything. Set a millisecond value here to dim again.
+#define IDLE_MS 0
 #define EXPAND_MS 10000       // an expanded row collapses itself
 
 static Preferences prefs;
@@ -762,7 +767,7 @@ void loop() {
   wasTouched = down;
 
   if (expanded >= 0 && now - expandedAtMs > EXPAND_MS) { expanded = -1; lastPoll = 0; }
-  if (!backlightDim && now - lastTouchMs > IDLE_MS) setBacklight(true);
+  if (IDLE_MS && !backlightDim && now - lastTouchMs > IDLE_MS) setBacklight(true);
 
   if (now - lastPoll >= POLL_MS) {
     lastPoll = now;

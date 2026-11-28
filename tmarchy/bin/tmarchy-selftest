@@ -704,6 +704,23 @@ fi
 assert_eq "the committed template that replaces secrets.h is present" "yes" \
 	"$([ -f "$DIR/dashboard/firmware/include/secrets.h.example" ] && echo yes || echo no)"
 
+# The version lives in a COMMITTED header, not in gitignored secrets.h, so a
+# bump is reviewable -- and the flash tool refuses to publish an image whose
+# version it cannot read, which makes this file load-bearing rather than
+# documentation.
+assert_match "the firmware version lives in a committed header" \
+	'^#define FW_VERSION "[0-9A-Za-z.+_-]+"$' \
+	"$(grep -h '^#define FW_VERSION' "$DIR/dashboard/firmware/include/version.h" 2>/dev/null)"
+
+if git -C "$DIR/.." check-ignore -q dashboard/firmware/include/version.h 2>/dev/null; then
+	fail "the version header is tracked, not ignored" "tracked" "IGNORED"
+else
+	pass "the version header is tracked, not ignored"
+fi
+
+assert_no_match "secrets.h.example no longer carries the version" \
+	'FW_VERSION' "$(/usr/bin/cat "$DIR/dashboard/firmware/include/secrets.h.example")"
+
 # The mocks are the thing the firmware is checked against, so a missing or
 # unrunnable generator means the review artifact has rotted.
 assert_eq "all five design mocks are present" "5" \

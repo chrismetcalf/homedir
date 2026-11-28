@@ -46,6 +46,21 @@ PUBLISH="${TMARCHY_DASHBOARD_FW:-$HOME/.local/share/tmarchy/firmware/cyd.bin}"
 die() { printf '\033[31mtmarchy-dashboard-flash:\033[0m %s\n' "$1" >&2; exit 1; }
 say() { printf '\033[36m==>\033[0m %s\n' "$1"; }
 
+# --- 5. publish the SAME build for OTA --------------------------------------
+# Last, and only after a successful flash: publishing a build that never made
+# it onto a device would have every OTHER display pull an untested image.
+publish() {
+	mkdir -p "$(dirname "$PUBLISH")"
+	cp "$BIN" "$PUBLISH"
+
+# The version travels WITH the image. If these two ever disagree the service
+# advertises one thing and serves another, every device sees a permanent
+# mismatch, and each one re-flashes itself on every boot.
+[ -n "$FW_VER" ] || die "could not read FW_VERSION out of include/version.h; refusing to publish an image with no version"
+	printf '%s\n' "$FW_VER" > "$PUBLISH.version"
+	say "published $PUBLISH v$FW_VER ($(md5sum "$PUBLISH" | cut -d' ' -f1))"
+}
+
 # --- 1. secrets -------------------------------------------------------------
 [ -f "$FW_DIR/include/secrets.h" ] ||
 	die "no $FW_DIR/include/secrets.h — copy include/secrets.h.example and fill it in"
@@ -64,10 +79,20 @@ rm -f "$BIN"
 "$PIO" run -d "$FW_DIR" -e "$ENVNAME"
 
 [ -s "$BIN" ] || die "the build produced no image at $BIN"
-say "built $(stat -c %s "$BIN") bytes, md5 $(md5sum "$BIN" | cut -d' ' -f1)"
+FW_VER="$(sed -n 's/^#define FW_VERSION *"\(.*\)".*/\1/p' "$FW_DIR/include/version.h" | head -1)"
+say "built $(stat -c %s "$BIN") bytes v${FW_VER:-UNKNOWN}, md5 $(md5sum "$BIN" | cut -d' ' -f1)"
 
 if [ "${1:-}" = "--compile-only" ]; then
 	say "--compile-only, stopping before the flash"
+	exit 0
+fi
+
+if [ "${1:-}" = "--publish-only" ]; then
+	# The ordinary deploy once one unit has been bootstrapped over USB: publish
+	# and let every display pull it on the poll it already makes. No device is
+	# touched, so cardy need not be reachable and nothing need be plugged in.
+	publish
+	say "no device flashed; displays will pull $FW_VER themselves within a poll or two"
 	exit 0
 fi
 
@@ -114,17 +139,8 @@ ssh -o BatchMode=yes -t "$HOST" \
 	"'$ESPTOOL' --chip esp32 --port '$PORT' --baud 460800 write_flash 0x10000 '$REMOTE'" ||
 	die "the flash failed. The device may be half-written: hold BOOT and retry before assuming hardware."
 
-# --- 5. publish the SAME build for OTA --------------------------------------
-# Last, and only after a successful flash: publishing a build that never made
-# it onto a device would have every OTHER display pull an untested image.
-mkdir -p "$(dirname "$PUBLISH")"
-cp "$BIN" "$PUBLISH"
 
-# The version travels WITH the image. If these two ever disagree the service
-# advertises one thing and serves another, every device sees a permanent
-# mismatch, and each one re-flashes itself on every boot.
-FW_VER="$(sed -n 's/^#define FW_VERSION  *"\(.*\)".*/\1/p' "$FW_DIR/include/secrets.h" | head -1)"
-[ -n "$FW_VER" ] || die "could not read FW_VERSION out of include/secrets.h; refusing to publish an image with no version"
-printf '%s\n' "$FW_VER" > "$PUBLISH.version"
-say "published $PUBLISH v$FW_VER ($(md5sum "$PUBLISH" | cut -d' ' -f1))"
-say "done. Bump FW_VERSION in include/secrets.h and TMARCHY_DASHBOARD_FW_VERSION together for the next build."
+publish
+say "done. Bump FW_VERSION in include/version.h; the .version file beside the
+    image is written from it, so the advertised version cannot drift from the
+    image it describes."
