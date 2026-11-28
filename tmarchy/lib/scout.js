@@ -323,6 +323,10 @@ function paneRows(panesRaw, paneState, active) {
       // eventually renders an agent as having waited negative time, which is
       // the reasoning tmux-agents-rows' --json already records for `seconds`.
       since: typeof ts === 'number' && ts > 0 ? ts : null,
+      // Read off the SAME session the clock was read from, never a second
+      // lookup: a detail describing one session while the age describes
+      // another is the drift this whole file is arranged to prevent.
+      detail: agentDetail(chosen, state),
     })
   }
   return out
@@ -397,24 +401,76 @@ function scoutSubagents() {
 const AGENT_RS = '\x1f'
 const AGENT_RANK = { wait: 0, busy: 1, done: 2, idle: 3 }
 
+// The ONE ordering rule for agent rows. Extracted from encodeAgentRows so the
+// sidebar, the bar and tmarchy-dashboard cannot order agents differently --
+// the invisible kind of drift, where a display reports the same "2 waiting" as
+// prefix + A but in a different order.
+function compareAgents(a, b) {
+  const r = (AGENT_RANK[a.state] ?? 9) - (AGENT_RANK[b.state] ?? 9)
+  if (r) return r
+  // Longest in state first. A missing timestamp sorts LAST within its group,
+  // not first: "we do not know" is not "has waited longest". A provider agent
+  // out of agents.d carries no timestamp at all, which is exactly this case.
+  return (a.since || Infinity) - (b.since || Infinity)
+}
+
+// Fields WITHIN a row, as AGENT_RS separates rows. A second separator exists
+// because the row now carries TWO fields that may contain spaces (the label
+// and the detail), and the old "the last field may contain spaces" rule can
+// only ever protect one of them.
+const AGENT_FS = '\x1e'
+
+// One home for the detail line, so the sidebar, the screensaver panel and any
+// later picker cannot disagree about what an agent is doing.
+//
+// PER STATE, because a fixed field would be wrong for most of them: `busy`
+// wants the command in flight, `wait` wants the thing being asked, and for a
+// finished agent scout writes stateReason "stop" -- a second line reading
+// "stop" costs a row to say nothing.
+//
+// lastToolError is DELIBERATELY NOT USED here. It is the last error of the
+// session, carrying no timestamp of its own, so a `done` agent that hit a
+// recovered warning an hour ago is indistinguishable from one that just
+// failed -- and a red second line on a healthy agent is a lie the row cannot
+// walk back. It becomes usable the day the state contract timestamps it.
+const DETAIL_MAX = 160
+function agentDetail(s, state) {
+  if (!s) return ''
+  const pending = (s.pendingToolUse && s.pendingToolUse.details) || ''
+  let raw = ''
+  if (state === 'wait') raw = pending || s.stateReason || ''
+  else if (state === 'busy') raw = s.stateReason || pending
+  return flattenDetail(raw)
+}
+
+// Control bytes become spaces rather than vanishing: scout's reasons carry real
+// newlines (`Bash: node -e '<newline>const fs = ...`), and deleting them welds
+// two tokens into one word that reads as a different command. This also keeps
+// both separators out of a field, which is what makes the row unambiguous --
+// the same job the label's strip has always done.
+function flattenDetail(raw) {
+  /* eslint-disable-next-line no-control-regex */
+  return String(raw == null ? '' : raw).replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ').trim().slice(0, DETAIL_MAX)
+}
+
 function encodeAgentRows(rows, windowNames) {
   if (!rows || !rows.length) return ''
   const names = windowNames || new Map()
   return rows
     .slice()
-    .sort((a, b) => {
-      const r = (AGENT_RANK[a.state] ?? 9) - (AGENT_RANK[b.state] ?? 9)
-      if (r) return r
-      // Longest in state first. A missing timestamp sorts LAST within its
-      // group, not first: "we do not know" is not "has waited longest".
-      return (a.since || Infinity) - (b.since || Infinity)
-    })
+    .sort(compareAgents)
     .map((r) => {
       const raw = names.get(r.windowId) || r.pane || ''
       /* eslint-disable-next-line no-control-regex */
       const label = String(raw).replace(/[\x00-\x1f\x7f]/g, '').trim() || String(r.pane || '?')
       const ts = r.since ? Math.floor(r.since / 1000) : 0
-      return `${r.state} ${ts} ${label}`
+      // state FS ts FS pane FS label FS detail. The pane id is what makes a
+      // row clickable -- the sidebar used to map a click back to a window by
+      // ROW ARITHMETIC, which broke the moment this section was added below
+      // the window list. Fields are fixed-position now, so neither the label
+      // nor the detail has to be last and both may contain spaces.
+      return [r.state, ts, r.pane || '', label, flattenDetail(r.detail)].join(AGENT_FS)
     })
     .join(AGENT_RS)
 }
@@ -434,6 +490,10 @@ module.exports = {
   paneRows,
   encodeAgentRows,
   AGENT_RS,
+  AGENT_FS,
+  agentDetail,
+  compareAgents,
+  flattenDetail,
   stateSince,
   scoutSubagents,
   windowSums,

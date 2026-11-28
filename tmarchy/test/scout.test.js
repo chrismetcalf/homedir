@@ -21,7 +21,14 @@ const {
   paneRows,
   stateSince,
   AGENT_RS,
+  AGENT_FS,
+  agentDetail,
 } = require('../lib/scout')
+
+// Field 3 is the label. Named rather than inlined, because every assertion
+// below that used to read `r.split(' ')[2]` kept passing as a DIFFERENT field
+// once a field was inserted ahead of it.
+const labelOf = (row) => row.split(AGENT_FS)[3]
 
 test('detects a live approval dialog', () => {
   const pane = ['some output', '  ❯ 1. Yes', '    2. No', 'Esc to cancel'].join('\n')
@@ -344,7 +351,7 @@ test('waiting agents lead, then longest in state first', () => {
     A('wait', 9500, '@1'),
     A('wait', 1000, '@2'),
   ], names).split(AGENT_RS)
-  assert.deepStrictEqual(out.map((r) => r.split(' ')[2]), ['w-old', 'w-new', 'b-new', 'd'],
+  assert.deepStrictEqual(out.map(labelOf), ['w-old', 'w-new', 'b-new', 'd'],
     'waits first, and within the waits the one waiting longest leads')
 })
 
@@ -354,16 +361,60 @@ test('an unknown timestamp sorts last in its group, not first', () => {
     A('wait', null, '@2'),
     A('wait', 8000, '@1'),
   ], names).split(AGENT_RS)
-  assert.deepStrictEqual(out.map((r) => r.split(' ')[2]), ['known', 'unknown'],
+  assert.deepStrictEqual(out.map(labelOf), ['known', 'unknown'],
     '"we do not know" must not outrank "has waited longest"')
 })
 
-test('the label is last, so a window name with spaces survives', () => {
-  const out = encodeAgentRows([A('busy', 7000, '@1')], new Map([['@1', 'my long name']]))
-  assert.strictEqual(out, 'busy 7 my long name')
-  // The consumer takes state and ts off the front and keeps the remainder, so
-  // the ONLY field allowed to contain a space is the last one.
-  assert.strictEqual(out.split(' ').slice(2).join(' '), 'my long name')
+test('fields are positional, so a label AND a detail may contain spaces', () => {
+  // This replaces "the label is last". It was last, and that could protect
+  // exactly one field -- which is why adding a detail needed a separator
+  // rather than another space-delimited field.
+  const out = encodeAgentRows(
+    [{ state: 'busy', since: 7000, windowId: '@1', pane: '%9', detail: 'Edit: a b c' }],
+    new Map([['@1', 'my long name']]))
+  assert.deepStrictEqual(out.split(AGENT_FS),
+    ['busy', '7', '%9', 'my long name', 'Edit: a b c'])
+})
+
+test('the pane id travels, because it is what makes a row clickable', () => {
+  // bin/tmux-sidebar-click maps a click to this id. Without it the sidebar
+  // fell back to row arithmetic over list-windows, which selected the wrong
+  // window as soon as the window list was truncated.
+  const out = encodeAgentRows([A('wait', 3000, '@1')], new Map([['@1', 'w']]))
+  assert.strictEqual(out.split(AGENT_FS)[2], '%9')
+})
+
+test('a detail is flattened, never welded', () => {
+  // scout writes real newlines into stateReason. Deleting them instead of
+  // replacing them joins two tokens into one word that reads as a different
+  // command: `/x` + `and more` must not become `/xand more`.
+  const out = encodeAgentRows(
+    [{ state: 'busy', since: 1000, windowId: '@1', pane: '%9', detail: 'rm /x\nand more' }],
+    new Map([['@1', 'w']]))
+  assert.strictEqual(out.split(AGENT_FS)[4], 'rm /x and more')
+})
+
+test('a detail cannot forge a field or a row boundary', () => {
+  const out = encodeAgentRows(
+    [{ state: 'busy', since: 1000, windowId: '@1', pane: '%9',
+       detail: `a${AGENT_FS}b${AGENT_RS}c\x1bd` }],
+    new Map([['@1', 'w']]))
+  assert.strictEqual(out.split(AGENT_RS).length, 1, 'one row, not two')
+  assert.strictEqual(out.split(AGENT_FS).length, 5, 'five fields, not seven')
+})
+
+test('agentDetail answers per state, and says nothing rather than "stop"', () => {
+  const s = { stateReason: 'stop', pendingToolUse: { details: 'Bash: ls' },
+              lastToolError: 'Exit code 2' }
+  assert.strictEqual(agentDetail(s, 'wait'), 'Bash: ls', 'what it is asking to do')
+  assert.strictEqual(agentDetail({ stateReason: 'Edit: x' }, 'busy'), 'Edit: x')
+  // A finished agent's stateReason IS "stop". A second line costing a row to
+  // say "stop" is worse than no second line. lastToolError is deliberately not
+  // used: it carries no timestamp, so it cannot tell a failure that just
+  // happened from a recovered warning an hour ago.
+  assert.strictEqual(agentDetail(s, 'done'), '')
+  assert.strictEqual(agentDetail(s, 'idle'), '')
+  assert.strictEqual(agentDetail(null, 'busy'), '')
 })
 
 test('control bytes are stripped from the label', () => {
@@ -372,14 +423,14 @@ test('control bytes are stripped from the label', () => {
   // boundary.
   const out = encodeAgentRows([A('wait', 3000, '@1')],
     new Map([['@1', 'a\x1bb\x1fc\x07d']]))
-  assert.strictEqual(out, 'wait 3 abcd')
+  assert.strictEqual(labelOf(out), 'abcd')
   assert.ok(!out.includes('\x1b'), 'no escape byte may survive')
   assert.ok(out.indexOf(AGENT_RS) === -1, 'no forged row separator may survive')
 })
 
 test('a label that sanitises to nothing falls back to the pane id', () => {
   const out = encodeAgentRows([A('idle', 2000, '@1')], new Map([['@1', '\x1b\x1b']]))
-  assert.strictEqual(out, 'idle 2 %9', 'an empty label would make the row unreadable')
+  assert.strictEqual(labelOf(out), '%9', 'an empty label would make the row unreadable')
 })
 
 test('the value is always one line', () => {
@@ -440,4 +491,48 @@ test('tmarchy-tick actually writes @agents-rows', () => {
   const src = fs.readFileSync(require('node:path').join(__dirname, '..', 'bin', 'tmarchy-tick'), 'utf8')
   assert.ok(/'@agents-rows'/.test(src), 'the tick must push the option')
   assert.ok(/encodeAgentRows\(/.test(src), 'and build it with the shared encoder')
+})
+
+// --- the shared ordering rule ----------------------------------------------
+// compareAgents and flattenDetail were module-private helpers inside
+// encodeAgentRows. tmarchy-dashboard needs both, and a second copy of either
+// is how the display and the sidebar would come to disagree -- the invisible
+// kind of drift. These assert the rule itself AND that encodeAgentRows still
+// goes through it.
+const { compareAgents, flattenDetail: flatten } = require('../lib/scout')
+
+test('compareAgents is the ONE ordering rule: wait first, longest in state first', () => {
+  const rows = [
+    { state: 'idle', since: 1000 },
+    { state: 'wait', since: 5000 },
+    { state: 'wait', since: 2000 },
+    { state: 'busy', since: 9000 },
+  ]
+  const got = rows.slice().sort(compareAgents).map((r) => `${r.state}@${r.since}`)
+  assert.deepStrictEqual(got, ['wait@2000', 'wait@5000', 'busy@9000', 'idle@1000'],
+    'compareAgents must rank by state then put the longest-waiting first')
+})
+
+test('compareAgents sorts an unknown age LAST in its group, because we-do-not-know is not longest', () => {
+  const rows = [
+    { state: 'wait', since: null },
+    { state: 'wait', since: 8000 },
+  ]
+  const got = rows.slice().sort(compareAgents).map((r) => r.since)
+  assert.deepStrictEqual(got, [8000, null],
+    'a provider agent with no timestamp must not outrank a pane agent that has waited')
+})
+
+test('encodeAgentRows orders via the SHARED comparator, not a private copy', () => {
+  const src = fs.readFileSync(require.resolve('../lib/scout'), 'utf8')
+  const body = src.slice(src.indexOf('function encodeAgentRows'))
+  assert.ok(/\.sort\(compareAgents\)/.test(body),
+    'encodeAgentRows must call .sort(compareAgents) so the sidebar and the dashboard cannot diverge')
+})
+
+test('flattenDetail is exported and replaces control bytes rather than deleting them', () => {
+  assert.strictEqual(flatten('rm /x\nand more'), 'rm /x and more',
+    'a newline must become a space, so two words do not fuse into one')
+  assert.strictEqual(flatten('a\u001fb'), 'a b',
+    'the row separator itself must not survive inside a field')
 })
