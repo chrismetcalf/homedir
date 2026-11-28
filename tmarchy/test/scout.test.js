@@ -589,3 +589,54 @@ test('liveRoster takes its freshness from statusAge, not from the newest transit
   assert.ok(/sourceAge: statusAge\(/.test(src),
     'deriving sourceAge from agent timestamps makes a quiet healthy system look stale')
 })
+
+// --- live-but-idle agents ---------------------------------------------------
+// scout's getActiveSessions keeps only the sessions it considers foreground, so
+// a claude sitting idle -- discovered by pane scan, no hook events since -- is
+// not in it. Five such agents were missing from the sidebar on 2026-11-28 while
+// their processes were alive and nothing had been closed.
+const { idleAgentSessions } = require('../lib/scout')
+
+const sess = (o) => Object.assign({ tmuxPane: '%1', endedAt: null, lastUpdated: 1000 }, o)
+const live = (...p) => new Set(p)
+
+test('a live pane whose session scout omits is recovered as an agent', () => {
+  const got = idleAgentSessions({ a: sess({ tmuxPane: '%1' }) }, live('%1', '%2'), new Map())
+  assert.deepStrictEqual(got.map((s) => s.tmuxPane), ['%1'],
+    'an idle session on a live pane must be recovered; otherwise a live agent vanishes')
+})
+
+test('a pane scout already has an opinion about is left to scout', () => {
+  const got = idleAgentSessions({ a: sess({ tmuxPane: '%1' }) }, live('%1'),
+    new Map([['%1', 'busy']]))
+  assert.deepStrictEqual(got, [],
+    'recovering a pane scout already rates would overwrite busy with idle')
+})
+
+test('an ENDED session is not recovered, because it really did finish', () => {
+  const got = idleAgentSessions({ a: sess({ endedAt: 123 }) }, live('%1'), new Map())
+  assert.deepStrictEqual(got, [],
+    'endedAt is scout saying the agent exited; that is not the case this fixes')
+})
+
+test('a session whose PANE is gone is not recovered', () => {
+  const got = idleAgentSessions({ a: sess({ tmuxPane: '%9' }) }, live('%1'), new Map())
+  assert.deepStrictEqual(got, [],
+    'a pane that no longer exists must not produce a row for a closed window')
+})
+
+test('two sessions on one pane recover as ONE agent, not two', () => {
+  const got = idleAgentSessions(
+    { a: sess({ tmuxPane: '%1', lastUpdated: 1 }), b: sess({ tmuxPane: '%1', lastUpdated: 2 }) },
+    live('%1'), new Map())
+  assert.strictEqual(got.length, 1, 'a pane with several idle sessions is still one agent')
+})
+
+test('computeScoutStates gives paneRows the UNIONED sessions, not just the active set', () => {
+  const src = fs.readFileSync(require.resolve('../lib/scout'), 'utf8')
+  const body = src.slice(src.indexOf('function computeScoutStates'))
+  assert.ok(/rows: paneRows\(panesRaw, paneState, known\)/.test(body),
+    'paneRows drops any pane it has no session for, so passing `active` would undo the recovery')
+  assert.ok(/idleAgentSessions\(cached\.status\.sessions/.test(body),
+    'and the union must actually be computed from the status file')
+})

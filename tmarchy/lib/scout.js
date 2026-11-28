@@ -228,6 +228,39 @@ function windowStates(panesRaw, paneState) {
 // and a stale red tab sends you to a pane that is not asking anything, the same
 // failure class that got the pendingToolUse heuristic deleted (see CLAUDE.md).
 // null is reserved for the cases where we genuinely learned nothing.
+// Panes holding a LIVE agent that scout's active set leaves out.
+//
+// render.getActiveSessions() picks ONE session per pane and keeps only the ones
+// it considers foreground, so a claude that has been sitting idle is not in it:
+// scout creates such a session by PANE DISCOVERY ("claude process discovered in
+// tmux pane %N") and it never receives a hook event afterwards, so its phase
+// stays `idle` and getActiveSessions passes over it.
+//
+// Measured 2026-11-28. Five panes each held a live `claude --resume` process,
+// every session with endedAt UNSET and phase `idle`, and all five were absent
+// from @agents-rows while prefix + A listed them. The agents had not gone
+// anywhere and nothing had been closed -- the sidebar was showing scout's
+// FOREGROUND set and calling it the agent list. An agent list that silently
+// omits a live agent is worse than no list, because the thing you would check
+// it for is whether anything is waiting on you.
+//
+// Pure: takes the session map, the set of panes that still exist, and the
+// states scout already has an opinion about.
+function idleAgentSessions(sessions, livePanes, paneState) {
+  const out = []
+  const seen = new Set()
+  for (const s of Object.values(sessions || {})) {
+    if (!s || !s.tmuxPane) continue
+    if (s.endedAt) continue                   // genuinely finished
+    if (paneState.has(s.tmuxPane)) continue   // scout already speaks for it
+    if (!livePanes.has(s.tmuxPane)) continue  // the PANE is gone, not just idle
+    if (seen.has(s.tmuxPane)) continue        // one row per pane
+    seen.add(s.tmuxPane)
+    out.push(s)
+  }
+  return out
+}
+
 function computeScoutStates() {
   const scoutDir = tmux(['show-env', '-g', 'SCOUT_DIR']).replace(/^SCOUT_DIR=/m, '').trim()
   // Scout absent, rather than unreadable: a genuine zero. Any tint still on a
@@ -254,6 +287,23 @@ function computeScoutStates() {
   const active = render.getActiveSessions(cached.status, cached.panes)
   const paneState = paneStates(active)
 
+  // ONE list-panes for all THREE rollups AND the liveness test below. Two
+  // calls would be two forks and, worse, two snapshots of a pane list another
+  // process is changing underneath us.
+  const panesRaw = tmux(['list-panes', '-a', '-F', '#{window_id} #{pane_id}'])
+  const livePanes = new Set()
+  for (const line of String(panesRaw || '').trim().split('\n')) {
+    const pane = line.split(' ')[1]
+    if (pane) livePanes.add(pane)
+  }
+
+  // Union in the live-but-idle agents scout's foreground set omits, as `idle`.
+  // They are added to paneState so the window tints see them too -- `idle` is
+  // the lowest priority, so a window with a busy pane still reads busy.
+  const idle = idleAgentSessions(cached.status.sessions, livePanes, paneState)
+  for (const s of idle) paneState.set(s.tmuxPane, 'idle')
+  const known = idle.length ? active.concat(idle) : active
+
   // Subagents per pane, rolled up from the same snapshot the tints come from.
   // getActiveSessions has already dropped the sessions scout considers finished,
   // which is the parent-liveness half of subagentCount's filter.
@@ -264,14 +314,12 @@ function computeScoutStates() {
     if (n) paneSubs.set(s.tmuxPane, (paneSubs.get(s.tmuxPane) || 0) + n)
   }
 
-  // ONE list-panes for all THREE rollups. Two calls would be two forks and,
-  // worse, two snapshots of a pane list another process is changing underneath
-  // us.
-  const panesRaw = tmux(['list-panes', '-a', '-F', '#{window_id} #{pane_id}'])
   return {
     states: windowStates(panesRaw, paneState),
     subs: windowSums(panesRaw, paneSubs),
-    rows: paneRows(panesRaw, paneState, active),
+    // `known`, not `active`: paneRows needs a session for every pane in
+    // paneState or it drops the row again at its own `if (!chosen) continue`.
+    rows: paneRows(panesRaw, paneState, known),
   }
 }
 
@@ -524,6 +572,7 @@ module.exports = {
   flattenDetail,
   statusAge,
   statusPath,
+  idleAgentSessions,
   stateSince,
   scoutSubagents,
   windowSums,
