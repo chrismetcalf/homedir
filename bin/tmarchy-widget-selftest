@@ -17,6 +17,10 @@ fail() { printf '  FAIL %s\n       expected: %s\n       actual:   %s\n' "$1" "$2
 assert_eq() { [ "$2" = "$3" ] && pass "$1" || fail "$1" "$2" "$3"; }
 assert_match() { printf '%s' "$3" | grep -qE -- "$2" && pass "$1" || fail "$1" "match: $2" "$3"; }
 assert_no_match() { printf '%s' "$3" | grep -qE -- "$2" && fail "$1" "NO match: $2" "$3" || pass "$1"; }
+# A skip is NOT an ok. The old secrets check printed `ok ... (no key found to
+# compare)` on a host with no credentials, which is an assertion that cannot
+# fail -- exactly what this repo forbids.
+skip() { printf '  skip %s\n       %s\n' "$1" "$2"; }
 
 R_WAIT='{"counts":{"wait":2,"busy":1,"done":0,"idle":3},"total":6,"waiting":[{"label":"9 gift-scout","age":"3m"},{"label":"homedir","age":"12s"}]}'
 R_QUIET='{"counts":{"wait":0,"busy":1,"done":0,"idle":5},"total":6,"waiting":[]}'
@@ -83,13 +87,45 @@ assert_no_match "it must never report quiet when it cannot see" 'all quiet' "$ou
 out="$(run "$TMPROOT/s10" "$R_WAIT" --nonsense)"
 assert_eq "an unknown argument is refused rather than ignored" "2" "$?"
 
+echo "the push path"
+# THE BUG THIS EXISTS FOR: the integration reads $LC_TERMINAL, $TMUX,
+# $INSIDE_EMACS and $PROMPT_COMMAND unguarded, so sourcing it under this
+# script's own `set -u` killed the pusher outright -- rc=1, empty stdout, empty
+# stderr, no state file, nothing on the phone. Every assertion above still
+# passed, because none of them reach the push. These two do, without pushing.
+# `set +u` must be the last option change before the source, and `set -u` must
+# come back after it. awk over the real file, so a reorder is caught.
+guard="$(awk '
+  /^set \+u$/            { seen_off = 1 }
+  /^\. "\$SHELLFISH_RC"/  { print (seen_off ? "guarded" : "UNGUARDED"); sourced = 1 }
+  sourced && /^set -u$/  { print "restored"; exit }
+' "$DIR/tmarchy-widget" | paste -sd, -)"
+assert_eq "the source of the integration is wrapped in set +u / set -u" "guarded,restored" "$guard"
+
+RC_CANDIDATE=""
+for c in "$HOME/.zsh/rc/shellfishrc" "$HOME/.shellfishrc"; do
+  [ -r "$c" ] && { RC_CANDIDATE="$c"; break; }
+done
+if [ -n "$RC_CANDIDATE" ]; then
+  # The pusher's own prologue, then the source, then: is widget callable?
+  got="$(bash -c 'set -uo pipefail; set +u; . "$1" >/dev/null 2>&1 || :; set -u
+    command -v widget >/dev/null 2>&1 && echo defined || echo missing' _ "$RC_CANDIDATE" 2>&1)"
+  assert_eq "sourcing the integration under this script's shell options defines widget" \
+    "defined" "$got"
+else
+  skip "sourcing the integration under this script's shell options defines widget" \
+    "no shellfish integration on this host"
+fi
+
 echo "secrets"
 out="$(run "$TMPROOT/s11" "$R_WAIT")"
-key="$(sed -n 's/^  local key=//p' "$HOME/.shellfishrc" 2>/dev/null | head -1)"
+# The real credential, from the file that actually holds it. No fallback that
+# passes: without a credential there is nothing to prove, so say skip.
+key="$(sed -n 's/^[[:space:]]*export[[:space:]]*//; s/^SHELLFISH_KEY=//p' "$HOME/.shellfish-secrets" 2>/dev/null | tr -d '"'"'"'\n' | head -c 64)"
 if [ -n "$key" ]; then
   assert_no_match "the device push key never appears in the output" "$key" "$out"
 else
-  pass "the device push key never appears in the output (no key found to compare)"
+  skip "the device push key never appears in the output" "no ~/.shellfish-secrets on this host"
 fi
 assert_no_match "nor does the push user id" 'secureshellfish.app' "$out"
 

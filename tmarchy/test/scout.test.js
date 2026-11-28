@@ -23,6 +23,8 @@ const {
   AGENT_RS,
   AGENT_FS,
   agentDetail,
+  tmuxEnvValue,
+  ensureTmuxEnv,
 } = require('../lib/scout')
 
 // Field 3 is the label. Named rather than inlined, because every assertion
@@ -672,4 +674,55 @@ test('the ticker publishes the MERGED roster, not scout panes alone', () => {
     'the tick must merge providers, or the sidebar lists fewer agents than the display')
   assert.ok(/readProviders\(\)/.test(src),
     'and it must actually read the drop directory to have anything to merge')
+})
+
+// --- $TMUX for a caller that is not a pane ----------------------------------
+// The bug these cover: with $TMUX unset, scout's sync marks every tracked pane
+// session ENDED and writes that to status.json, so a cron job or a pm2 service
+// reading the roster saw 6 agents where a pane saw 12 -- and saw NO waiting
+// pane agents at all, which is the only state the widget exists to report.
+
+test('a reported server becomes the TMUX value for a caller outside tmux', () => {
+  assert.strictEqual(tmuxEnvValue('', '/tmp/tmux-1000/default,1772389,0\n'),
+    '/tmp/tmux-1000/default,1772389,0',
+    'without this the cron widget under-reports the roster and reports no waiting panes')
+})
+
+test('a caller already inside a pane keeps its own TMUX', () => {
+  const env = { TMUX: '/tmp/tmux-1000/default,999,7' }
+  assert.strictEqual(tmuxEnvValue(env.TMUX, '/tmp/tmux-1000/default,1772389,0'), null,
+    'that value names the client its own session, and overriding it is strictly worse')
+  ensureTmuxEnv(env)
+  assert.strictEqual(env.TMUX, '/tmp/tmux-1000/default,999,7',
+    'ensureTmuxEnv must leave an existing pane environment exactly as it found it')
+})
+
+test('no server answering leaves TMUX as it was', () => {
+  const env = { TMUX: '' }
+  assert.strictEqual(ensureTmuxEnv(env), null,
+    'with no tmux server there is nothing to point at')
+  assert.strictEqual(env.TMUX, '',
+    'and nothing may be invented: an unparseable $TMUX makes tmux itself refuse')
+})
+
+test('an error message is not a socket', () => {
+  assert.strictEqual(tmuxEnvValue('', 'no server running on /tmp/tmux-1000/default'), null,
+    'tmux writes failures to stdout too, so the shape has to be checked')
+  assert.strictEqual(tmuxEnvValue('', '/tmp/tmux-1000/default,1772389'), null,
+    'socket,pid with no session id is not a $TMUX value')
+})
+
+test('only the first line of the report is used', () => {
+  assert.strictEqual(tmuxEnvValue('', '/tmp/a,1,0\n/tmp/b,2,0\n'), '/tmp/a,1,0',
+    'display-message can answer per session; the first server is the answer')
+})
+
+test('computeScoutStates resolves TMUX before it reads anything', () => {
+  // The predicate above passes happily while its caller ignores it, and that
+  // caller is the only reason it exists -- so assert the wiring structurally.
+  const src = fs.readFileSync(path.join(__dirname, '..', 'lib', 'scout.js'), 'utf8')
+  const body = src.slice(src.indexOf('function computeScoutStates() {'))
+  const head = body.slice(0, body.indexOf('const scoutDir'))
+  assert.ok(/ensureTmuxEnv\(\)/.test(head),
+    'ensureTmuxEnv must run BEFORE the first tmux read, or scout is asked the question with the wrong environment')
 })

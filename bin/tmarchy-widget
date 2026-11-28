@@ -13,6 +13,12 @@
 # Everything else in this repo can be run to see what it does; this one would
 # buzz a device, so seeing what it does and doing it are separate verbs.
 #
+# DRIVEN FROM CRON, every minute, alongside bin/otto-agents-publish. A minute
+# is how often it is allowed to NOTICE, not how often it pushes -- see the
+# throttling below. The crontab entry sends stderr to
+# ~/.local/state/tmarchy/widget.cron.err, truncating, so that file is empty
+# after a good run and holds the last failure after a bad one.
+#
 # THROTTLING is the real design constraint. Secure ShellFish's own
 # documentation says frequent widget updates are throttled by the system, so a
 # 5-second cadence like the sidebar's would simply be dropped, and silently.
@@ -23,9 +29,11 @@
 #     except when the waiting set grows, which is the one thing worth spending
 #     the budget on immediately.
 #
-# THE PUSH KEY lives in ~/.shellfishrc, which this sources. It is not in this
-# repo and must not be: it authenticates pushes to the user's own device.
-# Nothing here prints it, including --dry-run.
+# THE PUSH CREDENTIALS live in ~/.shellfish-secrets, read by the shellfish
+# integration this sources. They are not in this repo and must not be: they
+# authenticate pushes to the user's own device. Nothing here prints them,
+# including --dry-run, and widget()'s own stderr is kept out of cron mail
+# because a curl error can echo the push URL, which names the device.
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -201,23 +209,50 @@ fi
 
 # --- push -------------------------------------------------------------------
 # widget() is a shell FUNCTION from Secure ShellFish's integration, not a
-# binary, so it has to be sourced. It carries the device push key, which is why
-# that file is outside this repo and why nothing here echoes it.
-if [ ! -r "$HOME/.shellfishrc" ]; then
-	printf 'tmarchy-widget: no ~/.shellfishrc; nothing to push through\n' >&2
+# binary, so it has to be sourced.
+#
+# PREFER THE REPO'S FRAGMENT, .zsh/rc/shellfishrc, over the app installer's
+# ~/.shellfishrc. Both define widget(), but only the repo copy reads the push
+# credentials out of ~/.shellfish-secrets, which is the arrangement every other
+# pusher on this box uses (/opt/otto/scripts/otto-widget-health.sh sources
+# exactly this file). The installer's copy carries its own credentials inline
+# and, measured here, RETURNS 1 WITHOUT A WORD under bash -- which is how this
+# script came to exit 1 silently. Neither file may be echoed.
+SHELLFISH_RC=""
+for c in "$HOME/.zsh/rc/shellfishrc" "$HOME/.shellfishrc"; do
+	[ -r "$c" ] && { SHELLFISH_RC="$c"; break; }
+done
+if [ -z "$SHELLFISH_RC" ]; then
+	printf 'tmarchy-widget: no shellfish integration to push through\n' >&2
 	exit 1
 fi
-# shellcheck disable=SC1091
-. "$HOME/.shellfishrc" >/dev/null 2>&1 || :
-if ! command -v widget >/dev/null 2>&1; then
-	printf 'tmarchy-widget: ~/.shellfishrc defines no widget function\n' >&2
-	exit 1
-fi
+# widget()'s own diagnostics are kept, but NOT on this script's stderr: the
+# push URL carries the device user id, and an unlucky curl error prints the URL
+# it was given. They go to a 0600 file beside the state instead, so a failure
+# is explainable without putting an identifier into a cron mail or a log.
+ERRLOG="$STATE.err"
+: > "$ERRLOG" 2>/dev/null || :
+chmod 600 "$ERRLOG" 2>/dev/null || :
 
+# NOUNSET IS FATAL ACROSS THIS SOURCE, and that cost an hour. The integration
+# reads $LC_TERMINAL, $TMUX, $INSIDE_EMACS and $PROMPT_COMMAND unguarded, so
+# under `set -u` sourcing it kills this script outright -- and the `|| :` does
+# NOT catch it, because an unbound variable is a shell-fatal error rather than
+# a failing command. Paired with a `2>&1` on the source, the entire script
+# exited 1 with empty stdout, empty stderr and no state file: indistinguishable
+# from a push that silently did nothing. Never discard this stream again.
+set +u
+# shellcheck disable=SC1090
+. "$SHELLFISH_RC" >/dev/null 2>>"$ERRLOG" || :
+set -u
+if ! command -v widget >/dev/null 2>&1; then
+	printf 'tmarchy-widget: %s defines no widget function (see %s)\n' "$SHELLFISH_RC" "$ERRLOG" >&2
+	exit 1
+fi
 if [ -n "$TARGET" ]; then
-	widget --target "$TARGET" "${ARGS[@]}" >/dev/null 2>&1
+	widget --target "$TARGET" "${ARGS[@]}" >/dev/null 2>>"$ERRLOG"
 else
-	widget "${ARGS[@]}" >/dev/null 2>&1
+	widget "${ARGS[@]}" >/dev/null 2>>"$ERRLOG"
 fi
 rc=$?
 
@@ -228,6 +263,6 @@ if [ "$rc" -eq 0 ]; then
 		"$SIG_HASH" "$NOW" "${WAITING:-0}" > "$STATE"
 	chmod 600 "$STATE"
 else
-	printf 'tmarchy-widget: push failed (rc=%s)\n' "$rc" >&2
+	printf 'tmarchy-widget: push failed (rc=%s); see %s\n' "$rc" "$ERRLOG" >&2
 fi
 exit "$rc"

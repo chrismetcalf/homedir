@@ -261,7 +261,48 @@ function idleAgentSessions(sessions, livePanes, paneState) {
   return out
 }
 
+// A $TMUX value for a caller that is not inside a pane.
+//
+// MEASURED, and it is not cosmetic: with $TMUX unset, scout's sync concludes
+// that every tracked pane session has ENDED and rewrites status.json saying so
+// -- `terminalReason: "pane %1 no longer exists"` on panes that tmux itself
+// lists in the same second. On this box that turned a 12-agent roster into 6
+// and dropped every waiting PANE agent, which is the one thing the widget and
+// the displays exist to show. Isolated to this single variable: identical
+// `env -i` runs differing only in TMUX gave 7 rows and 1 row, repeatedly.
+//
+// So every caller that is NOT a tmux pane -- the cron widget, the pm2
+// dashboard service, any future job -- needs this, and it lives HERE because
+// a fix in one caller leaves the others silently short. The pm2 service is
+// currently correct only by accident: it inherited $TMUX from the pane pm2 was
+// started in, and would start under-reporting the first time it is restarted
+// from anywhere else.
+//
+// Pure, so the shape can be asserted without a tmux server: `current` is the
+// caller's own $TMUX and `reported` is what tmux says. Returns null for "leave
+// it alone", which covers both already-inside-tmux and no-server.
+function tmuxEnvValue(current, reported) {
+  // Inside a pane already: never override. That value identifies the client's
+  // own server and session, and guessing over it would be worse than useless.
+  if (current) return null
+  const v = String(reported || '').trim().split('\n')[0].trim()
+  // socket,pid,session -- anything else means no server answered, and an
+  // unparseable value exported as $TMUX would make tmux itself refuse.
+  if (!/^\/[^,]+,[0-9]+,[0-9]+$/.test(v)) return null
+  return v
+}
+
+// `display-message -p` rather than `list-sessions`: it answers with no client
+// attached and without a session argument, which is exactly the position a
+// cron job is in.
+function ensureTmuxEnv(env = process.env) {
+  const v = tmuxEnvValue(env.TMUX, tmux(['display-message', '-p', '#{socket_path},#{pid},0']))
+  if (v) env.TMUX = v
+  return v
+}
+
 function computeScoutStates() {
+  ensureTmuxEnv()
   const scoutDir = tmux(['show-env', '-g', 'SCOUT_DIR']).replace(/^SCOUT_DIR=/m, '').trim()
   // Scout absent, rather than unreadable: a genuine zero. Any tint still on a
   // window is left over from a scout that is no longer there, so clear it.
@@ -564,6 +605,8 @@ function resetScoutStates() {
 }
 
 module.exports = {
+  tmuxEnvValue,
+  ensureTmuxEnv,
   scoutStates,
   scoutRows,
   paneRows,
