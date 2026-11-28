@@ -30,6 +30,7 @@ const http = require('http')
 const fs = require('fs')
 const path = require('path')
 const os = require('os')
+const crypto = require('crypto')
 
 // realpathSync so the bin/ PATH symlink resolves to the real tmarchy tree.
 const HERE = path.dirname(fs.realpathSync(__filename))
@@ -60,6 +61,32 @@ function deviceFor(token) {
   const entry = map[token]
   if (!entry || typeof entry !== 'object') return null
   return typeof entry.device === 'string' && entry.device ? entry.device : 'unnamed'
+}
+
+// --- firmware, for OTA ------------------------------------------------------
+// ai-host-management/smart-weather-clock/CLAUDE.md ends "No exposed update
+// mechanism -- no OTA endpoint, no version string ... treat this as a
+// fixed-function appliance", written up as a defect. With several units, cardy
+// is the BOOTSTRAP and this is the steady state: one physical visit per device,
+// ever. cardputer-bridge already serves firmware this way.
+const FW_BIN = process.env.TMARCHY_DASHBOARD_FW ||
+  path.join(os.homedir(), '.local', 'share', 'tmarchy', 'firmware', 'cyd.bin')
+const FW_VERSION = process.env.TMARCHY_DASHBOARD_FW_VERSION || '0.1.0'
+
+// md5 of the published image, cached by mtime+size so a 1MB file is not
+// re-hashed on every 2s poll from every device. (That cache is a performance
+// property and is NOT asserted by the suite.)
+let fwStamp = ''
+let fwMd5 = ''
+function firmwareMd5() {
+  let st
+  try { st = fs.statSync(FW_BIN) } catch { return '' }
+  const stamp = `${st.mtimeMs}:${st.size}`
+  if (stamp === fwStamp) return fwMd5
+  try { fwMd5 = crypto.createHash('md5').update(fs.readFileSync(FW_BIN)).digest('hex') }
+  catch { return '' }
+  fwStamp = stamp
+  return fwMd5
 }
 
 function bearer(req) {
@@ -93,6 +120,10 @@ function json(res, code, body) {
     'content-length': Buffer.byteLength(text),
     'cache-control': 'no-store',
     'x-roster-computations': String(computations),
+    // Advertised on EVERY response, so a device learns about a new build from
+    // the poll it already makes and never needs a separate version check.
+    'x-latest-fw': FW_VERSION,
+    'x-fw-md5': firmwareMd5(),
   })
   res.end(text)
 }
@@ -119,6 +150,21 @@ const server = http.createServer((req, res) => {
     return json(res, 200, payload({
       agents, sourceAge, now, detail: WANT_DETAIL, palette: readPalette(STATE),
     }))
+  }
+
+  if (url === '/firmware/cyd.bin') {
+    let buf
+    try { buf = fs.readFileSync(FW_BIN) } catch {
+      return json(res, 404, { error: 'no firmware published' })
+    }
+    process.stdout.write(`[ota] ${device} pulled ${FW_VERSION} (${buf.length} bytes)\n`)
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-length': buf.length,
+      'x-latest-fw': FW_VERSION,
+      'x-fw-md5': firmwareMd5(),
+    })
+    return res.end(buf)
   }
 
   return json(res, 404, { error: 'not found' })

@@ -619,4 +619,42 @@ printf '%s\n' '{"t0k3n":{"device":"cyd-1"}}' > "$DASH_TOKENS"
 assert_eq "and restoring it works again, so the refusal was the token not the service" \
 	"200" "$(code "$DASH/agents" "${GOOD[@]}")"
 
+# --- tmarchy-dashboard: OTA -------------------------------------------------
+# A device must learn about a new build from the poll it already makes. The
+# service was started above with TMARCHY_DASHBOARD_FW pointing at a path that
+# does not exist yet, so the unpublished case is exercised first.
+echo "dashboard OTA"
+
+hdr() { curl -sD - -o /dev/null "$DASH/agents" "${GOOD[@]}" | tr -d '\r'; }
+
+assert_match "every response advertises the firmware version" \
+	'^[Xx]-[Ll]atest-[Ff][Ww]: 0\.1\.0$' "$(hdr)"
+
+# Nothing published yet: the md5 must be EMPTY, not a constant. Without this,
+# the md5 assertion further down would pass for a hardcoded string.
+assert_match "with no image published the advertised md5 is empty, not invented" \
+	'^[Xx]-[Ff][Ww]-[Mm][Dd]5: *$' "$(hdr)"
+
+assert_eq "with no image published the firmware route 404s rather than serving empty" \
+	"404" "$(code "$DASH/firmware/cyd.bin" "${GOOD[@]}")"
+
+assert_eq "the firmware route is token-gated like everything else" \
+	"401" "$(code "$DASH/firmware/cyd.bin")"
+
+# Publish one. No restart: the route reads the file per request.
+printf 'FAKEFIRMWARE' > "$DASH_FW"
+
+assert_eq "the published image is served byte for byte" "FAKEFIRMWARE" \
+	"$(curl -s "$DASH/firmware/cyd.bin" "${GOOD[@]}")"
+
+DASH_MD5="$(printf 'FAKEFIRMWARE' | md5sum | cut -d' ' -f1)"
+assert_match "the advertised md5 is the md5 of the bytes actually served" \
+	"^[Xx]-[Ff][Ww]-[Mm][Dd]5: $DASH_MD5\$" "$(hdr)"
+
+# And it tracks a REPUBLISH, or a device would never pull the second build.
+printf 'SECONDBUILD' > "$DASH_FW"
+DASH_MD5B="$(printf 'SECONDBUILD' | md5sum | cut -d' ' -f1)"
+assert_match "republishing changes the advertised md5, so a device sees build two" \
+	"^[Xx]-[Ff][Ww]-[Mm][Dd]5: $DASH_MD5B\$" "$(hdr)"
+
 exit "$FAILED"
