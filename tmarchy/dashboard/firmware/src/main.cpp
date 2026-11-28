@@ -1,0 +1,366 @@
+// tmarchy-dashboard -- which agents are waiting on you, on a 240x320 CYD.
+//
+// Polls GET /agents on tmarchy-dashboard every POLL_MS and draws it. The server
+// has already sorted (waiting first, longest in state first), truncated to
+// DETAIL_COLS and stripped control bytes, so this file measures nothing and
+// allocates nothing: fixed buffers, no String in the draw path.
+//
+// THE RULE THIS FILE EXISTS TO KEEP: a dashboard that shows stale state as
+// current is worse than a blank screen. It is the one failure that makes you
+// stop trusting the device, after which it may as well be switched off. So
+// there are two separate warnings, because they are different faults:
+//
+//   NO LINK      we cannot reach the service          (the link is down)
+//   SOURCE STALE we reached it, but scout stopped      (the data is old)
+//
+// The second matters because the service will happily keep answering with a
+// frozen roster, and a frozen roster reads as a reassuring "nothing needs you".
+//
+// Layout constants are copied from ../design/make-mocks.js, which generates the
+// mocks this is checked against. Change a band there and here together.
+#include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <TFT_eSPI.h>
+#include "secrets.h"
+
+// ---- layout (see ../design/make-mocks.js) ----------------------------------
+#define SCR_W 240
+#define SCR_H 320
+#define HEAD   38          // header band height
+#define FOOT   27          // footer band height
+#define BODY_Y (HEAD + 2)
+#define BODY_H (SCR_H - FOOT - BODY_Y)   // 253
+#define ROW1   18          // a collapsed row
+#define ROW2   36          // a row with a detail line
+#define BAR     4          // the state stripe
+#define PAD     9          // text inset
+
+#define MAX_AGENTS 14
+#define COLS       31      // DETAIL_COLS (30) + NUL
+#define POLL_MS          2000
+#define STALE_LINK_MS   15000   // no answer for this long -> NO LINK
+#define STALE_FAILS         3   // ...or this many consecutive failures
+#define STALE_SOURCE_S    120   // server's own data older than this -> SOURCE STALE
+
+TFT_eSPI tft = TFT_eSPI();
+
+// ---- palette ---------------------------------------------------------------
+// Served by the API so nothing is compiled in and `tmarchy-theme sync` moves
+// the display with the bar. The defaults are tokyo-night, which is what a host
+// with no tmarchy state renders -- never black on black.
+struct Palette {
+  uint16_t bg, fg, dim, border, accent, wait, busy, done, idle;
+};
+static Palette pal;
+
+static uint16_t rgb565(const char *hex, uint16_t fallback) {
+  if (!hex || hex[0] != '#' || strlen(hex) < 7) return fallback;
+  long v = strtol(hex + 1, nullptr, 16);
+  if (v < 0) return fallback;
+  uint8_t r = (v >> 16) & 0xFF, g = (v >> 8) & 0xFF, b = v & 0xFF;
+  return tft.color565(r, g, b);
+}
+
+static void defaultPalette() {
+  pal.bg = rgb565("#1a1b26", TFT_BLACK);
+  pal.fg = rgb565("#c0caf5", TFT_WHITE);
+  pal.dim = rgb565("#565f89", TFT_DARKGREY);
+  pal.border = rgb565("#3b4261", TFT_DARKGREY);
+  pal.accent = rgb565("#7aa2f7", TFT_BLUE);
+  pal.wait = rgb565("#f7768e", TFT_RED);
+  pal.busy = rgb565("#e0af68", TFT_YELLOW);
+  pal.done = rgb565("#9ece6a", TFT_GREEN);
+  pal.idle = pal.dim;
+}
+
+// ---- the roster ------------------------------------------------------------
+struct Agent {
+  char state[6];
+  char label[COLS];
+  char detail[COLS];
+  long seconds;      // -1 means unknown; the server sends null for a provider
+};
+static Agent agents[MAX_AGENTS];
+static int nAgents = 0;
+static int cWait = 0, cBusy = 0, cDone = 0, cIdle = 0;
+static long sourceAge = -1;      // -1 = the server does not know either
+
+static uint32_t lastOkMs = 0;
+static int failCount = 0;
+static bool everOk = false;
+
+static uint16_t colourFor(const char *state) {
+  if (!strcmp(state, "wait")) return pal.wait;
+  if (!strcmp(state, "busy")) return pal.busy;
+  if (!strcmp(state, "done")) return pal.done;
+  return pal.idle;
+}
+
+// "3m", "12s", "9h", "2d" -- and "-" when the age is unknown, which is a
+// provider agent. Printing "0s" for unknown would be a small lie that reads
+// exactly like a measured value.
+static void ageText(long s, char *out, size_t n) {
+  if (s < 0) { snprintf(out, n, "-"); return; }
+  if (s < 60) snprintf(out, n, "%lds", s);
+  else if (s < 3600) snprintf(out, n, "%ldm", s / 60);
+  else if (s < 86400) snprintf(out, n, "%ldh", s / 3600);
+  else snprintf(out, n, "%ldd", s / 86400);
+}
+
+// ---- fetch -----------------------------------------------------------------
+// Returns false on ANY failure without touching the agent array, so a failed
+// poll keeps the last good frame on screen rather than blanking it.
+static bool fetchRoster() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  char url[160];
+  snprintf(url, sizeof(url), "http://%s:%d/agents", DASH_HOST, DASH_PORT);
+
+  HTTPClient http;
+  http.setTimeout(3000);
+  if (!http.begin(url)) return false;
+  http.addHeader("Authorization", "Bearer " DASH_TOKEN);
+
+  int code = http.GET();
+  if (code != 200) { http.end(); return false; }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, http.getStream());
+  http.end();
+  if (err) return false;
+
+  JsonObject p = doc["palette"];
+  if (!p.isNull()) {
+    pal.bg = rgb565(p["bg"] | "", pal.bg);
+    pal.fg = rgb565(p["fg"] | "", pal.fg);
+    pal.dim = rgb565(p["dim"] | "", pal.dim);
+    pal.border = rgb565(p["border"] | "", pal.border);
+    pal.accent = rgb565(p["accent"] | "", pal.accent);
+    pal.wait = rgb565(p["wait"] | "", pal.wait);
+    pal.busy = rgb565(p["busy"] | "", pal.busy);
+    pal.done = rgb565(p["done"] | "", pal.done);
+    pal.idle = rgb565(p["idle"] | "", pal.idle);
+  }
+
+  JsonObject c = doc["counts"];
+  cWait = c["wait"] | 0;
+  cBusy = c["busy"] | 0;
+  cDone = c["done"] | 0;
+  cIdle = c["idle"] | 0;
+
+  // A null source_age means the server cannot tell either. -1, not 0: zero
+  // would claim the data was written this second.
+  sourceAge = doc["source_age"].isNull() ? -1 : (long)(doc["source_age"] | 0);
+
+  nAgents = 0;
+  for (JsonObject a : doc["agents"].as<JsonArray>()) {
+    if (nAgents >= MAX_AGENTS) break;
+    Agent &g = agents[nAgents];
+    snprintf(g.state, sizeof(g.state), "%s", a["state"] | "idle");
+    snprintf(g.label, sizeof(g.label), "%s", a["label"] | "?");
+    snprintf(g.detail, sizeof(g.detail), "%s", a["detail"] | "");
+    g.seconds = a["seconds"].isNull() ? -1 : (long)(a["seconds"] | 0);
+    nAgents++;
+  }
+  return true;
+}
+
+// ---- draw ------------------------------------------------------------------
+static void drawHeader() {
+  tft.fillRect(0, 0, SCR_W, HEAD, pal.bg);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(pal.accent, pal.bg);
+  tft.drawString("AGENTS", PAD, 4, 2);
+
+  char buf[40];
+  // The counts line is the summary you read from across the desk, so it takes
+  // the wait colour whenever anything is waiting.
+  snprintf(buf, sizeof(buf), "%d WAIT  %d BUSY  %d IDLE", cWait, cBusy, cDone + cIdle);
+  tft.setTextColor(cWait ? pal.wait : pal.dim, pal.bg);
+  tft.drawString(buf, PAD, 21, 2);
+
+  tft.drawFastHLine(0, HEAD, SCR_W, pal.border);
+}
+
+static void drawBody(bool dimmed) {
+  tft.fillRect(0, BODY_Y, SCR_W, BODY_H, pal.bg);
+
+  // AGENTS FIRST, DETAILS WITH THE LEFTOVERS. One line per agent is committed
+  // before any second line, so a crowded screen loses detail, never an agent.
+  // A `wait` row gets its detail first; `busy` only from what is left.
+  bool two[MAX_AGENTS] = {false};
+  int used = nAgents * ROW1;
+  for (int pass = 0; pass < 2; pass++) {
+    for (int i = 0; i < nAgents; i++) {
+      if (two[i] || !agents[i].detail[0]) continue;
+      bool isWait = !strcmp(agents[i].state, "wait");
+      if (pass == 0 ? !isWait : isWait) continue;
+      if (used + (ROW2 - ROW1) > BODY_H) continue;
+      two[i] = true;
+      used += ROW2 - ROW1;
+    }
+  }
+
+  int y = BODY_Y, drawn = 0;
+  for (int i = 0; i < nAgents; i++) {
+    int h = two[i] ? ROW2 : ROW1;
+    // Reserve a line for "+N more" only when there will actually be one.
+    int limit = BODY_Y + BODY_H - ((i < nAgents - 1) ? 14 : 0);
+    if (y + h > limit) break;
+
+    uint16_t col = colourFor(agents[i].state);
+    uint16_t label = two[i] ? pal.fg : pal.dim;
+    if (dimmed) { col = pal.border; label = pal.border; }
+
+    tft.fillRect(0, y + 1, BAR, h - 2, col);
+    tft.setTextColor(label, pal.bg);
+    tft.drawString(agents[i].label, BAR + PAD, y + 2, 2);
+
+    char age[8];
+    ageText(agents[i].seconds, age, sizeof(age));
+    tft.setTextDatum(TR_DATUM);
+    tft.setTextColor(dimmed ? pal.border : (two[i] ? col : pal.dim), pal.bg);
+    tft.drawString(age, SCR_W - PAD, y + 2, 2);
+    tft.setTextDatum(TL_DATUM);
+
+    if (two[i]) {
+      tft.setTextColor(dimmed ? pal.border : pal.dim, pal.bg);
+      tft.drawString(agents[i].detail, BAR + PAD, y + 19, 2);
+    }
+    y += h;
+    drawn++;
+  }
+
+  if (drawn < nAgents) {
+    char more[24];
+    snprintf(more, sizeof(more), "+%d more", nAgents - drawn);
+    tft.setTextColor(pal.dim, pal.bg);
+    tft.drawString(more, BAR + PAD, y + 1, 2);
+  }
+
+  if (nAgents == 0) {
+    // A designed empty state, not a blank screen: a blank screen is
+    // indistinguishable from a dead device.
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(pal.dim, pal.bg);
+    tft.drawString("no agents", SCR_W / 2, BODY_Y + BODY_H / 2, 2);
+    tft.setTextDatum(TL_DATUM);
+  }
+}
+
+// The band that says the screen is not to be trusted. Drawn OVER the dimmed
+// body rather than replacing it, so the last known state stays readable while
+// being plainly marked as history.
+static void drawWarning(const char *title, const char *sub) {
+  int y = BODY_Y + 86;
+  tft.fillRect(0, y, SCR_W, 54, pal.bg);
+  tft.drawFastHLine(0, y, SCR_W, pal.wait);
+  tft.drawFastHLine(0, y + 53, SCR_W, pal.wait);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(pal.wait, pal.bg);
+  tft.drawString(title, SCR_W / 2, y + 18, 4);
+  tft.setTextColor(pal.fg, pal.bg);
+  tft.drawString(sub, SCR_W / 2, y + 40, 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
+static void drawFooter(bool linkOk, uint32_t outageMs) {
+  tft.fillRect(0, SCR_H - FOOT, SCR_W, FOOT, pal.bg);
+  tft.drawFastHLine(0, SCR_H - FOOT, SCR_W, pal.border);
+
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(pal.dim, pal.bg);
+  tft.drawString(DASH_HOST, PAD, SCR_H - FOOT + 6, 2);
+
+  // The age of the DATA, not the time of the last repaint. The whole point is
+  // that a frozen screen cannot look current.
+  char right[24];
+  if (!linkOk) snprintf(right, sizeof(right), "%lus ago", (unsigned long)(outageMs / 1000));
+  else if (sourceAge < 0) snprintf(right, sizeof(right), "age ?");
+  else snprintf(right, sizeof(right), "%lds", sourceAge);
+
+  uint16_t dot = linkOk ? (sourceAge >= 0 && sourceAge <= STALE_SOURCE_S ? pal.done : pal.busy)
+                        : pal.wait;
+  tft.fillCircle(SCR_W - PAD - 42, SCR_H - FOOT + 13, 3, dot);
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(dot, pal.bg);
+  tft.drawString(right, SCR_W - PAD, SCR_H - FOOT + 6, 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
+// ---- wiring ----------------------------------------------------------------
+static void splash(const char *msg) {
+  tft.fillScreen(pal.bg);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(pal.accent, pal.bg);
+  tft.drawString("AGENTS", SCR_W / 2, SCR_H / 2 - 16, 4);
+  tft.setTextColor(pal.dim, pal.bg);
+  tft.drawString(msg, SCR_W / 2, SCR_H / 2 + 10, 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
+void setup() {
+  Serial.begin(115200);
+  defaultPalette();
+
+  tft.init();
+  tft.setRotation(0);            // portrait, 240x320
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, HIGH);
+
+  // A visible frame immediately: a blank screen during a slow DHCP lease is
+  // indistinguishable from a device that failed to boot.
+  splash("connecting...");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  for (int i = 0; i < 60 && WiFi.status() != WL_CONNECTED; i++) delay(250);
+
+  splash(WiFi.status() == WL_CONNECTED ? "waiting for roster..." : "no wifi");
+  lastOkMs = millis();
+}
+
+void loop() {
+  static uint32_t lastPoll = 0;
+  uint32_t now = millis();
+
+  if (now - lastPoll >= POLL_MS) {
+    lastPoll = now;
+    if (fetchRoster()) {
+      lastOkMs = now;
+      failCount = 0;
+      everOk = true;
+    } else if (failCount < 1000) {
+      failCount++;
+    }
+
+    uint32_t outage = now - lastOkMs;
+    bool linkOk = !(failCount >= STALE_FAILS || outage >= STALE_LINK_MS);
+
+    if (!everOk) {
+      splash(linkOk ? "waiting for roster..." : "cannot reach server");
+      drawFooter(linkOk, outage);
+      return;
+    }
+
+    drawHeader();
+    drawBody(!linkOk);
+    if (!linkOk) {
+      char sub[40];
+      snprintf(sub, sizeof(sub), "no answer for %lus", (unsigned long)(outage / 1000));
+      drawWarning("NO LINK", sub);
+    } else if (sourceAge > STALE_SOURCE_S) {
+      // The link is fine and the service answered -- scout stopped. Without
+      // this the device would draw a frozen roster as the current one.
+      char sub[40];
+      snprintf(sub, sizeof(sub), "scout last wrote %lds ago", sourceAge);
+      drawWarning("SOURCE STALE", sub);
+    }
+    drawFooter(linkOk, outage);
+  }
+
+  delay(25);
+}

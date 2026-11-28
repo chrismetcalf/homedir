@@ -673,18 +673,46 @@ fi
 
 # git check-ignore exits 0 only when the path really is ignored, so this is a
 # positive assertion about the rule and not a grep of the file's text.
-if git -C "$DIR/.." check-ignore -q tmarchy/dashboard/firmware/secrets.h; then
+if git -C "$DIR/.." check-ignore -q tmarchy/dashboard/firmware/include/secrets.h; then
 	pass "the firmware's wifi credentials and token are gitignored"
 else
 	fail "the firmware's wifi credentials and token are gitignored" "ignored" "TRACKED"
 fi
 
 assert_eq "the committed template that replaces secrets.h is present" "yes" \
-	"$([ -f "$DIR/dashboard/firmware/secrets.h.example" ] && echo yes || echo no)"
+	"$([ -f "$DIR/dashboard/firmware/include/secrets.h.example" ] && echo yes || echo no)"
 
 # The mocks are the thing the firmware is checked against, so a missing or
 # unrunnable generator means the review artifact has rotted.
 assert_eq "all five design mocks are present" "5" \
 	"$(ls "$DIR"/dashboard/design/state-*.svg 2>/dev/null | wc -l | tr -d ' ')"
+
+# --- tmarchy-dashboard: the firmware and the mocks agree --------------------
+# The mocks are what the firmware is reviewed against, so a drifted constant
+# makes the picture a lie. Both files declare the same numbers; assert they
+# really are the same rather than trusting a comment that says so.
+echo "dashboard layout constants"
+
+FW="$DIR/dashboard/firmware/src/main.cpp"
+MK="$DIR/dashboard/design/make-mocks.js"
+
+fw_def() { grep -oE "^#define $1 +[0-9]+" "$FW" | head -1 | grep -oE '[0-9]+'; }
+mk_def() { grep -oE "\b$1 = [0-9]+" "$MK" | head -1 | grep -oE '[0-9]+'; }
+
+for k in HEAD FOOT ROW1 ROW2 BAR PAD; do
+	assert_eq "the firmware and the mocks agree on $k" "$(mk_def "$k")" "$(fw_def "$k")"
+done
+
+# DETAIL_COLS is COLS-1 in the firmware, because the buffer carries the NUL.
+assert_eq "the firmware's row buffer holds exactly DETAIL_COLS plus a NUL" \
+	"$(( $(sed -n 's/^const DETAIL_COLS = \([0-9]*\).*/\1/p' "$MK" | head -1) + 1 ))" \
+	"$(fw_def COLS)"
+
+# And the numbers must have actually been READ, or every assertion above is
+# comparing one empty string with another.
+assert_match "the constants were really extracted, not two empty strings" \
+	'^[0-9]+$' "$(fw_def HEAD)"
+assert_match "the MOCK constants were really extracted too" \
+	'^[0-9]+$' "$(mk_def FOOT)"
 
 exit "$FAILED"
