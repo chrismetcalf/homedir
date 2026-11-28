@@ -119,5 +119,12 @@ ssh -o BatchMode=yes -t "$HOST" \
 # it onto a device would have every OTHER display pull an untested image.
 mkdir -p "$(dirname "$PUBLISH")"
 cp "$BIN" "$PUBLISH"
-say "published $PUBLISH for OTA ($(md5sum "$PUBLISH" | cut -d' ' -f1))"
+
+# The version travels WITH the image. If these two ever disagree the service
+# advertises one thing and serves another, every device sees a permanent
+# mismatch, and each one re-flashes itself on every boot.
+FW_VER="$(sed -n 's/^#define FW_VERSION  *"\(.*\)".*/\1/p' "$FW_DIR/include/secrets.h" | head -1)"
+[ -n "$FW_VER" ] || die "could not read FW_VERSION out of include/secrets.h; refusing to publish an image with no version"
+printf '%s\n' "$FW_VER" > "$PUBLISH.version"
+say "published $PUBLISH v$FW_VER ($(md5sum "$PUBLISH" | cut -d' ' -f1))"
 say "done. Bump FW_VERSION in include/secrets.h and TMARCHY_DASHBOARD_FW_VERSION together for the next build."

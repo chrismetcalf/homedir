@@ -25,6 +25,7 @@
 #include <TFT_eSPI.h>
 #include "secrets.h"
 #include <Preferences.h>
+#include <Update.h>
 
 // ---- layout (see ../design/make-mocks.js) ----------------------------------
 #define SCR_W 240
@@ -165,6 +166,13 @@ static uint32_t lastOkMs = 0;
 static int failCount = 0;
 static bool everOk = false;
 
+// OTA state, declared up here because fetchRoster() records the advertised
+// version and the loop acts on it.
+#define OTA_MIN_OK 3
+static char advertisedFw[24] = "";
+static bool otaTried = false;
+static int okStreak = 0;
+
 static uint16_t colourFor(const char *state) {
   if (!strcmp(state, "wait")) return pal.wait;
   if (!strcmp(state, "busy")) return pal.busy;
@@ -199,6 +207,10 @@ static bool fetchRoster() {
   http.setTimeout(3000);
   if (!http.begin(url)) return false;
   http.addHeader("Authorization", "Bearer " DASH_TOKEN);
+  // The server advertises the current build on EVERY response, so learning
+  // about an update costs no extra request.
+  static const char *wanted[] = {"x-latest-fw"};
+  http.collectHeaders(wanted, 1);
 
   int code = http.GET();
   if (code != 200) {
@@ -212,6 +224,14 @@ static bool fetchRoster() {
   DeserializationError err = deserializeJson(doc, http.getStream());
   http.end();
   if (err) { Serial.printf("[fetch] bad json: %s\n", err.c_str()); return false; }
+
+  // Captured before the body is used, so even a payload we reject still tells
+  // us a new build exists.
+  {
+    String adv = http.header("x-latest-fw");
+    if (adv.length() && adv.length() < sizeof(advertisedFw))
+      snprintf(advertisedFw, sizeof(advertisedFw), "%s", adv.c_str());
+  }
 
   JsonObject p = doc["palette"];
   if (!p.isNull()) {
@@ -250,6 +270,89 @@ static bool fetchRoster() {
   Serial.printf("[fetch] ok: %d agents, %d waiting, source_age %lds\n",
                 nAgents, cWait, sourceAge);
   return true;
+}
+
+// ---- OTA -------------------------------------------------------------------
+// The server half of this (X-Latest-FW, X-FW-MD5, GET /firmware/cyd.bin) was
+// built first and tested; this is the device half, without which none of it
+// does anything. The partition table is `default`, so there are two 1.25MB app
+// slots and Update writes into the one we are not running from.
+//
+// Guards, because an update that loops is worse than no update:
+//   - at least OTA_MIN_OK consecutive good fetches first, so a marginal link
+//     cannot start a 1MB download it will drop halfway;
+//   - ONE attempt per boot, so a build that keeps failing to apply retries on
+//     the next power cycle rather than forever.
+static void otaProgress(const char *msg, int pct) {
+  tft.fillRect(0, BODY_Y + 86, SCR_W, 54, pal.bg);
+  tft.drawFastHLine(0, BODY_Y + 86, SCR_W, pal.accent);
+  tft.drawFastHLine(0, BODY_Y + 139, SCR_W, pal.accent);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(pal.accent, pal.bg);
+  tft.drawString("UPDATING", SCR_W / 2, BODY_Y + 104, 4);
+  char line[40];
+  if (pct >= 0) snprintf(line, sizeof(line), "%s  %d%%", msg, pct);
+  else snprintf(line, sizeof(line), "%s", msg);
+  tft.setTextColor(pal.fg, pal.bg);
+  tft.drawString(line, SCR_W / 2, BODY_Y + 126, 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
+static void otaApply(const char *version) {
+  char url[160];
+  snprintf(url, sizeof(url), "http://%s:%d/firmware/cyd.bin", DASH_HOST, DASH_PORT);
+  Serial.printf("[ota] %s -> %s, pulling %s\n", FW_VERSION, version, url);
+  otaProgress("starting", -1);
+
+  HTTPClient http;
+  http.setTimeout(15000);
+  if (!http.begin(url)) { Serial.println("[ota] begin failed"); return; }
+  http.addHeader("Authorization", "Bearer " DASH_TOKEN);
+
+  int code = http.GET();
+  int len = http.getSize();
+  if (code != 200 || len <= 0) {
+    Serial.printf("[ota] HTTP %d, length %d -- aborted\n", code, len);
+    otaProgress("download failed", -1);
+    http.end();
+    return;
+  }
+
+  if (!Update.begin(len)) {
+    // Almost always "not enough space": the image outgrew the 1.25MB slot.
+    Serial.printf("[ota] Update.begin(%d) refused: %s\n", len, Update.errorString());
+    otaProgress("no room on device", -1);
+    http.end();
+    return;
+  }
+
+  Update.onProgress([](size_t done, size_t total) {
+    static int last = -1;
+    int pct = total ? (int)((done * 100) / total) : 0;
+    if (pct != last && pct % 5 == 0) { otaProgress("writing", pct); last = pct; }
+  });
+
+  size_t written = Update.writeStream(*http.getStreamPtr());
+  http.end();
+
+  if (written != (size_t)len) {
+    Serial.printf("[ota] wrote %u of %d bytes -- aborting, the running image is untouched\n",
+                  (unsigned)written, len);
+    Update.abort();
+    otaProgress("transfer truncated", -1);
+    return;
+  }
+  if (!Update.end() || !Update.isFinished()) {
+    Serial.printf("[ota] finalise failed: %s\n", Update.errorString());
+    otaProgress("verify failed", -1);
+    return;
+  }
+
+  Serial.printf("[ota] ok, %u bytes written; restarting into %s\n",
+                (unsigned)written, version);
+  otaProgress("rebooting", 100);
+  delay(800);
+  ESP.restart();
 }
 
 // ---- draw ------------------------------------------------------------------
@@ -667,8 +770,18 @@ void loop() {
       lastOkMs = now;
       failCount = 0;
       everOk = true;
+      if (okStreak < 1000) okStreak++;
     } else if (failCount < 1000) {
       failCount++;
+      okStreak = 0;
+    }
+
+    // Apply an update only on a link that has proved itself, and only once per
+    // boot. advertisedFw is empty until a response has carried the header.
+    if (!otaTried && okStreak >= OTA_MIN_OK && advertisedFw[0] &&
+        strcmp(advertisedFw, FW_VERSION) != 0) {
+      otaTried = true;
+      otaApply(advertisedFw);
     }
 
     uint32_t outage = now - lastOkMs;

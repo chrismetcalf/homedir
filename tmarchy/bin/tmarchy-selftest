@@ -657,6 +657,28 @@ DASH_MD5B="$(printf 'SECONDBUILD' | md5sum | cut -d' ' -f1)"
 assert_match "republishing changes the advertised md5, so a device sees build two" \
 	"^[Xx]-[Ff][Ww]-[Mm][Dd]5: $DASH_MD5B\$" "$(hdr)"
 
+# The advertised version must come from the file BESIDE the image, not from an
+# env var. When those two can drift, the service advertises one version and
+# serves another, every device sees a permanent mismatch, and each re-flashes
+# itself on every boot -- forever.
+printf '%s\n' '9.9.9' > "$DASH_FW.version"
+assert_match "the advertised version is read from the image's .version sidecar" \
+	'^[Xx]-[Ll]atest-[Ff][Ww]: 9\.9\.9$' "$(hdr)"
+
+# A republished image with a new version must advertise the NEW one, or a
+# device that already updated once would never see the next build.
+printf 'THIRDBUILD' > "$DASH_FW"
+printf '%s\n' '9.9.10' > "$DASH_FW.version"
+assert_match "a republish picks up the new version as well as the new md5" \
+	'^[Xx]-[Ll]atest-[Ff][Ww]: 9\.9\.10$' "$(hdr)"
+
+# Garbage in the sidecar must not be advertised as a version: the device
+# compares it against its own compiled string and would churn on nonsense.
+printf '%s\n' 'not a version!!' > "$DASH_FW.version"
+assert_match "a malformed .version falls back instead of advertising garbage" \
+	'^[Xx]-[Ll]atest-[Ff][Ww]: 0\.1\.0$' "$(hdr)"
+rm -f "$DASH_FW.version"
+
 # --- tmarchy-dashboard: wiring ----------------------------------------------
 # Structural, because a unit test of a module says nothing about whether the
 # thing is reachable or whether the secret is ignored.
