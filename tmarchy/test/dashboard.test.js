@@ -20,8 +20,10 @@ test('detail is truncated to the width the screen can draw, with an ellipsis', (
   const got = payload(Object.assign({ agents: [A({ detail: 'Bash: ' + 'x'.repeat(80) })] }, base))
   assert.strictEqual(got.agents[0].detail.length, DETAIL_COLS,
     `detail must be exactly ${DETAIL_COLS} chars once truncated, so the firmware never has to`)
-  assert.ok(got.agents[0].detail.endsWith('…'),
-    'a truncated detail must end in an ellipsis so the cut is visible on the device')
+  // '...' and not a one-character ellipsis: the device's font is ASCII, and a
+  // glyph it lacks renders as a box, which reads as corruption, not as a cut.
+  assert.ok(got.agents[0].detail.endsWith('...'),
+    'a truncated detail must end in an ASCII ellipsis so the cut is visible on the device')
 })
 
 test('a detail that fits is left exactly as it is', () => {
@@ -103,4 +105,24 @@ test('readPalette falls back to a COMPLETE palette when the file is missing', ()
     assert.ok(/^#[0-9a-f]{6}$/i.test(got[k]),
       `the fallback palette must define ${k} as a hex colour, or the device draws black on black`)
   }
+})
+
+test('a glyph the device cannot draw is folded away, not sent as a box', () => {
+  // otto-agents-publish prefixes its labels with a nerd-font robot. The panel
+  // draws with TFT_eSPI font 2, which is ASCII: a glyph it lacks renders as a
+  // BOX, and a box reads as corruption rather than as a marker. Provider
+  // agents stay distinguishable on the device via the `producer` field, which
+  // needs no font at all.
+  const got = payload(Object.assign({ agents: [A({ label: '\u{f06a9} gift-scout' })] }, base))
+  assert.strictEqual(got.agents[0].label, 'gift-scout',
+    'the nerd-font robot must not reach a panel whose font is ASCII')
+  assert.ok(!/[^\x20-\x7e]/.test(JSON.stringify(got)),
+    'and nothing else in the payload may be non-ASCII either')
+})
+
+test('a provider agent still carries what the device marks it with', () => {
+  const got = payload(Object.assign(
+    { agents: [A({ label: '\u{f06a9} opus', producer: 'otto' })] }, base))
+  assert.strictEqual(got.agents[0].producer, 'otto',
+    'folding the glyph must not also remove the only thing left that says "not a pane"')
 })

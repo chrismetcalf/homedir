@@ -33,6 +33,18 @@
 #   CYD_FLASH_HOST=other CYD_FLASH_PORT=/dev/ttyUSB1 tmarchy-dashboard-flash
 set -euo pipefail
 
+# --device <name> flashes ONE named display with ITS OWN token. One token per
+# device is the whole point of the token file's shape: a display can then be
+# revoked on its own. The token is only compiled into THIS build -- the
+# firmware stores it in NVS on first boot and reads NVS from then on, so the
+# shared OTA image never overwrites a device's identity.
+DEVICE=""
+prev=""
+for i in "$@"; do
+	case "$prev" in --device) DEVICE="$i" ;; esac
+	prev="$i"
+done
+
 HOST="${CYD_FLASH_HOST:-cardy}"
 PORT="${CYD_FLASH_PORT:-/dev/ttyUSB0}"
 ENVNAME="${CYD_FLASH_ENV:-cyd}"
@@ -69,7 +81,33 @@ if grep -q 'FILL-IN-YOUR' "$FW_DIR/include/secrets.h"; then
 	die "include/secrets.h still has FILL-IN-YOUR placeholders; set WIFI_SSID and WIFI_PASSWORD"
 fi
 
-# --- 2. compile -------------------------------------------------------------
+# --- 2. the device's token --------------------------------------------------
+TOKENS="${TMARCHY_DASHBOARD_TOKENS:-$HOME/.config/tmarchy/dashboard-tokens.json}"
+if [ -n "$DEVICE" ]; then
+	# Mints one if this device has none, PRESERVING every existing entry --
+	# clobbering the file would lock out every other display.
+	TOK="$(node -e '
+const fs = require("fs"), crypto = require("crypto")
+const [file, device] = process.argv.slice(1)
+let map = {}
+try { map = JSON.parse(fs.readFileSync(file, "utf8")) } catch { map = {} }
+if (!map || typeof map !== "object") map = {}
+for (const [t, e] of Object.entries(map)) {
+  if (e && e.device === device) { process.stdout.write(t); process.exit(0) }
+}
+const t = crypto.randomBytes(24).toString("base64url")
+map[t] = { device }
+fs.mkdirSync(require("path").dirname(file), { recursive: true })
+fs.writeFileSync(file, JSON.stringify(map, null, 2) + "\n", { mode: 0o600 })
+fs.chmodSync(file, 0o600)
+process.stdout.write(t)
+' "$TOKENS" "$DEVICE")" || die "could not read or mint a token for $DEVICE"
+	[ -n "$TOK" ] || die "no token for $DEVICE"
+	say "device $DEVICE, token ${#TOK} chars (from $TOKENS)"
+	export PLATFORMIO_BUILD_FLAGS="-DDASH_TOKEN='\"$TOK\"'"
+fi
+
+# --- 3. compile -------------------------------------------------------------
 [ -x "$PIO" ] || die "no PlatformIO at $PIO (set PIO_BIN)"
 
 say "compiling $ENVNAME"
@@ -140,7 +178,13 @@ ssh -o BatchMode=yes -t "$HOST" \
 	die "the flash failed. The device may be half-written: hold BOOT and retry before assuming hardware."
 
 
-publish
+if [ -n "$DEVICE" ]; then
+	say "not publishing: this build has $DEVICE's token compiled in, and
+    publishing it would provision the next virgin display with the wrong
+    identity. Run --publish-only for a token-neutral OTA image."
+else
+	publish
+fi
 say "done. Bump FW_VERSION in include/version.h; the .version file beside the
     image is written from it, so the advertised version cannot drift from the
     image it describes."

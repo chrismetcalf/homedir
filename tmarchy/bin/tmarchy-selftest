@@ -738,7 +738,7 @@ MK="$DIR/dashboard/design/make-mocks.js"
 fw_def() { grep -oE "^#define $1 +[0-9]+" "$FW" | head -1 | grep -oE '[0-9]+'; }
 mk_def() { grep -oE "\b$1 = [0-9]+" "$MK" | head -1 | grep -oE '[0-9]+'; }
 
-for k in HEAD FOOT ROW1 ROW2 BAR PAD; do
+for k in HEAD FOOT ROW1 BAR PAD; do
 	assert_eq "the firmware and the mocks agree on $k" "$(mk_def "$k")" "$(fw_def "$k")"
 done
 

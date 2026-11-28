@@ -54,9 +54,22 @@ function readPalette(statePath) {
   return out
 }
 
+// The device draws with TFT_eSPI's built-in font 2, which is ASCII. A glyph it
+// lacks renders as a BOX, and a box is worse than a missing character: it looks
+// like corruption. So the payload is folded to ASCII here rather than hoping
+// the panel copes -- the nerd-font robot otto-agents-publish puts in front of
+// its labels is exactly the case that showed this.
+//
+// Provider agents are still distinguishable on the device: it marks them from
+// the `producer` field, which needs no font at all.
+function asciiOnly(s) {
+  /* eslint-disable-next-line no-control-regex */
+  return String(s == null ? '' : s).replace(/[^\x20-\x7e]+/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
 function truncate(s, n) {
-  const flat = flattenDetail(s)
-  return flat.length <= n ? flat : flat.slice(0, n - 1) + '…'
+  const flat = asciiOnly(flattenDetail(s))
+  return flat.length <= n ? flat : flat.slice(0, n - 3) + '...'
 }
 
 function payload({ agents = [], sourceAge = null, palette = FALLBACK_PALETTE,

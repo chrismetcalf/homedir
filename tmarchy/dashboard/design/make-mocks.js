@@ -20,7 +20,7 @@ const C = {
 const W = 240, H = 320
 const HEAD = 38, FOOT = 27                 // header / footer band heights
 const BODY_Y = HEAD + 2, BODY_H = H - FOOT - BODY_Y
-const ROW1 = 18, ROW2 = 36                 // collapsed / expanded row heights
+const ROW1 = 18                            // every row is ONE line
 const BAR = 4, PAD = 9                     // state stripe width, text inset
 const DETAIL_COLS = 30                     // server truncates to this
 
@@ -43,32 +43,37 @@ function render({ clock, counts, rows, footer, overlay, dimBody }) {
   o.push(t(PAD, 32, counts.text, { fill: counts.fill, size: 12 }))
   o.push(rect(0, HEAD, W, 1, C.border))
 
-  // --- body: one line per agent, two for the ones that need you ------------
-  // Fit greedily, then DERIVE the overflow count. It is never hand-set: a mock
-  // that states "+6 more" while the body would really hold ten rows is lying
-  // about the one rule it exists to demonstrate.
+  // --- body: ONE LINE PER AGENT -------------------------------------------
+  // The detail is on demand: tap a row and the device draws the expanded
+  // overlay (state-expanded.svg). Two-line rows spent the body on three or
+  // four agents and moved the layout whenever one changed state, which is the
+  // opposite of what a glance wants -- a row in the same place every time, and
+  // fourteen of them instead of seven.
+  //
+  // "+N more" is DERIVED from real capacity, never hand-set: a mock claiming
+  // "+6 more" while the body holds fourteen rows would be lying about the one
+  // rule it exists to demonstrate.
   const MORE_H = 14
-  const h = (r) => (r.detail ? ROW2 : ROW1)
   let fit = [], used = 0
   for (const r of rows) {
-    if (used + h(r) > BODY_H) break
-    fit.push(r); used += h(r)
+    if (used + ROW1 > BODY_H) break
+    fit.push(r); used += ROW1
   }
-  // Give back rows until the "+N more" line has somewhere to go.
-  while (fit.length < rows.length && used + MORE_H > BODY_H) used -= h(fit.pop())
+  while (fit.length < rows.length && used + MORE_H > BODY_H) { fit.pop(); used -= ROW1 }
   const left = rows.length - fit.length
 
   const g = []
   let y = BODY_Y
   for (const r of fit) {
-    const two = !!r.detail
-    g.push(rect(0, y + 1, BAR, h(r) - 2, C[r.state]))
-    g.push(t(BAR + PAD, y + 14, r.label, { fill: two ? C.fg : C.fgMuted, size: 13, weight: two ? 700 : 400 }))
-    g.push(t(W - PAD, y + 14, r.age, { fill: two ? C[r.state] : C.dim, size: 12, anchor: 'end' }))
-    if (two) g.push(t(BAR + PAD, y + 29, trunc(r.detail, DETAIL_COLS), { fill: C.dim, size: 11 }))
-    y += h(r)
+    g.push(rect(0, y + 1, BAR, ROW1 - 2, C[r.state]))
+    // A provider agent -- an otto goal or container -- gets a pip rather than a
+    // glyph: the device's font is ASCII and cannot draw the producer's robot.
+    if (r.producer) g.push(`<circle cx="${BAR + 4}" cy="${y + 9}" r="2" fill="${C[r.state]}"/>`)
+    g.push(t(BAR + PAD + (r.producer ? 5 : 0), y + 13, r.label, { fill: C.fg, size: 13 }))
+    g.push(t(W - PAD, y + 13, r.age, { fill: C[r.state], size: 12, anchor: 'end' }))
+    y += ROW1
   }
-  if (left) g.push(t(BAR + PAD, y + 13, `+${left} more`, { fill: C.dim, size: 11 }))
+  if (left) g.push(t(BAR + PAD, y + 12, `+${left} more`, { fill: C.dim, size: 11 }))
   o.push(dimBody ? `<g opacity="0.28">${g.join('')}</g>` : g.join(''))
 
   // --- overlay: the one state that must never be mistaken for fresh data ---

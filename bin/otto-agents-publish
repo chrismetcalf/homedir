@@ -69,7 +69,13 @@ const ICON_REALTIME = '\u{f06a9}' // robot: the same glyph tmux-cmd and the bar
 const args = process.argv.slice(2)
 const has = (f) => args.includes(f)
 const DOCTOR = has('--doctor')
-const ALL = has('--all')
+// Idle lanes are INCLUDED by default (2026-11-28, at the user's request:
+// "all of my otto agents aren't showing up in the list"). They used to be
+// filtered out on the argument that three permanently-idle rows would crowd
+// out agents doing real work -- but the thing you look at an agent list for is
+// to know what exists, and a list that hides most of it is answering a
+// different question. --busy-only restores the old behaviour.
+const ALL = !has('--busy-only')
 const WATCH = has('--watch') ? Number(args[args.indexOf('--watch') + 1]) || 5 : 0
 
 // --- pure shaping -----------------------------------------------------------
@@ -142,7 +148,7 @@ async function collect(libs) {
       if (!state) continue
       out.push({
         key: agentKey('goal', lane.slug),
-        label: shortLabel(lane.slug),
+        label: `${ICON_REALTIME} ${shortLabel(lane.slug)}`,
         state,
         agentType: 'claude',
         icon: ICON_GOAL,
@@ -158,7 +164,7 @@ async function collect(libs) {
       if (!state) continue
       out.push({
         key: agentKey('rt', lane),
-        label: `otto-${lane}`,
+        label: `${ICON_REALTIME} ${lane}`,
         state,
         agentType: 'claude',
         icon: ICON_REALTIME,
@@ -166,9 +172,10 @@ async function collect(libs) {
     } catch { /* that lane is not answering */ }
   }
 
-  // Idle lanes are infrastructure sitting warm rather than work in progress,
-  // and three permanently-idle rows would crowd out the panel's budget for
-  // agents that are actually doing something. --all keeps them for debugging.
+  // Idle lanes are infrastructure sitting warm rather than work in progress.
+  // They are kept anyway: the sidebar's own budget already spends on waiting
+  // agents first and drops detail before it drops a row, so a warm lane costs
+  // a line it can afford rather than hiding something that matters.
   return ALL ? out : out.filter((a) => a.state !== 'idle')
 }
 

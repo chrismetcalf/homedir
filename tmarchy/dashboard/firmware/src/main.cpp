@@ -36,11 +36,10 @@
 #define BODY_Y (HEAD + 2)
 #define BODY_H (SCR_H - FOOT - BODY_Y)   // 253
 #define ROW1   18          // a collapsed row
-#define ROW2   36          // a row with a detail line
 #define BAR     4          // the state stripe
 #define PAD     9          // text inset
 
-#define MAX_AGENTS 14
+#define MAX_AGENTS 14   // BODY_H / ROW1 = 14 single-line rows
 #define COLS       31      // DETAIL_COLS (30) + NUL
 #define POLL_MS          2000
 #define STALE_LINK_MS   15000   // no answer for this long -> NO LINK
@@ -76,6 +75,35 @@
 #define EXPAND_MS 10000       // an expanded row collapses itself
 
 static Preferences prefs;
+
+// ---- the device token -----------------------------------------------------
+// Kept in NVS, not compiled in, because ONE OTA image is served to EVERY
+// display. A compiled-in token would mean every update overwrote each device's
+// identity with whichever device's token happened to build the image -- so
+// either all displays share one token, losing per-device revocation, or OTA
+// breaks them. NVS gives both: one image, one token each.
+//
+// A virgin device has nothing in NVS, so the token compiled into the flashing
+// build is stored on first boot. Every boot after that, and every OTA image,
+// reads NVS and ignores whatever was compiled in.
+static char dashToken[64] = "";
+
+static void loadDashToken() {
+  prefs.begin("tmarchy", true);
+  size_t n = prefs.getString("dash.token", dashToken, sizeof(dashToken));
+  prefs.end();
+  if (n > 1 && dashToken[0]) {
+    Serial.printf("[auth] token from NVS (%u chars)\n", (unsigned)strlen(dashToken));
+    return;
+  }
+  // First boot on this unit: adopt the compiled-in token and keep it.
+  snprintf(dashToken, sizeof(dashToken), "%s", DASH_TOKEN);
+  if (!dashToken[0]) { Serial.println("[auth] NO TOKEN: NVS empty and none compiled in"); return; }
+  prefs.begin("tmarchy", false);
+  prefs.putString("dash.token", dashToken);
+  prefs.end();
+  Serial.printf("[auth] provisioned token into NVS (%u chars)\n", (unsigned)strlen(dashToken));
+}
 static bool touchCalibrated = false;
 static uint32_t lastTouchMs = 0;
 static bool backlightDim = false;
@@ -160,6 +188,7 @@ struct Agent {
   char label[COLS];
   char detail[COLS];
   char pane[8];      // "%12", or empty for an agent with no pane
+  bool provider;     // came from agents.d rather than from a tmux pane
   long seconds;      // -1 means unknown; the server sends null for a provider
 };
 static Agent agents[MAX_AGENTS];
@@ -211,7 +240,7 @@ static bool fetchRoster() {
   HTTPClient http;
   http.setTimeout(3000);
   if (!http.begin(url)) return false;
-  http.addHeader("Authorization", "Bearer " DASH_TOKEN);
+  http.addHeader("Authorization", String("Bearer ") + dashToken);
   // The server advertises the current build on EVERY response, so learning
   // about an update costs no extra request.
   static const char *wanted[] = {"x-latest-fw"};
@@ -269,6 +298,7 @@ static bool fetchRoster() {
     snprintf(g.label, sizeof(g.label), "%s", a["label"] | "?");
     snprintf(g.detail, sizeof(g.detail), "%s", a["detail"] | "");
     snprintf(g.pane, sizeof(g.pane), "%s", a["pane"] | "");
+    g.provider = strlen(a["producer"] | "") > 0;
     g.seconds = a["seconds"].isNull() ? -1 : (long)(a["seconds"] | 0);
     nAgents++;
   }
@@ -312,7 +342,7 @@ static void otaApply(const char *version) {
   HTTPClient http;
   http.setTimeout(15000);
   if (!http.begin(url)) { Serial.println("[ota] begin failed"); return; }
-  http.addHeader("Authorization", "Bearer " DASH_TOKEN);
+  http.addHeader("Authorization", String("Bearer ") + dashToken);
 
   int code = http.GET();
   int len = http.getSize();
@@ -380,59 +410,49 @@ static void drawHeader(bool force) {
 static void drawBody(bool dimmed, bool force) {
   if (force) tft.fillRect(0, BODY_Y, SCR_W, BODY_H, pal.bg);
 
-  // AGENTS FIRST, DETAILS WITH THE LEFTOVERS. One line per agent is committed
-  // before any second line, so a crowded screen loses detail, never an agent.
-  // A `wait` row gets its detail first; `busy` only from what is left.
-  bool two[MAX_AGENTS] = {false};
-  int used = nAgents * ROW1;
-  for (int pass = 0; pass < 2; pass++) {
-    for (int i = 0; i < nAgents; i++) {
-      if (two[i] || !agents[i].detail[0]) continue;
-      bool isWait = !strcmp(agents[i].state, "wait");
-      if (pass == 0 ? !isWait : isWait) continue;
-      if (used + (ROW2 - ROW1) > BODY_H) continue;
-      two[i] = true;
-      used += ROW2 - ROW1;
-    }
-  }
-
+  // ONE LINE PER AGENT, always. The detail is on demand: tap a row and the
+  // expanded overlay shows it. Two-line rows spent the body on three or four
+  // agents and made the layout move every time an agent changed state, which
+  // is the opposite of what a glance wants -- a row in the same place every
+  // time, and 14 of them instead of 7.
   int y = BODY_Y, drawn = 0;
   rowsDrawn = 0;
   for (int i = 0; i < nAgents; i++) {
-    int h = two[i] ? ROW2 : ROW1;
     // Reserve a line for "+N more" only when there will actually be one.
     int limit = BODY_Y + BODY_H - ((i < nAgents - 1) ? 14 : 0);
-    if (y + h > limit) break;
+    if (y + ROW1 > limit) break;
 
     uint16_t col = colourFor(agents[i].state);
-    uint16_t label = two[i] ? pal.fg : pal.dim;
+    uint16_t label = pal.fg;
     if (dimmed) { col = pal.border; label = pal.border; }
 
     char age[8];
     ageText(agents[i].seconds, age, sizeof(age));
 
-    // Everything this row's pixels depend on. If it is unchanged the row is
-    // left alone, which is what removes the twice-a-second flash.
+    // Everything this row's pixels depend on. An unchanged row is not touched,
+    // which is what removes the twice-a-second flash.
     char sig[72];
-    snprintf(sig, sizeof(sig), "%d|%s|%s|%s|%s|%d", two[i] ? 2 : 1,
-             agents[i].state, agents[i].label, age,
-             two[i] ? agents[i].detail : "", dimmed ? 1 : 0);
+    snprintf(sig, sizeof(sig), "%s|%s|%s|%d|%d", agents[i].state, agents[i].label,
+             age, agents[i].provider ? 1 : 0, dimmed ? 1 : 0);
     bool changed = force || strcmp(sig, prevRowSig[drawn]) != 0;
     snprintf(prevRowSig[drawn], sizeof(prevRowSig[0]), "%s", sig);
 
     if (changed) {
-      tft.fillRect(0, y + 1, BAR, h - 2, col);
-      drawPadded(BAR + PAD, y + 2, agents[i].label, LBL_CHARS, label, pal.bg);
+      tft.fillRect(0, y + 1, BAR, ROW1 - 2, col);
+      // Marks an agent with no tmux pane -- an otto goal or container. Drawn
+      // rather than lettered, because font 2 is ASCII and the nerd-font robot
+      // the producer puts in the label cannot render here at all.
+      if (agents[i].provider) tft.fillCircle(BAR + 4, y + 8, 2, dimmed ? pal.border : col);
+      drawPadded(BAR + PAD + (agents[i].provider ? 5 : 0), y + 2, agents[i].label,
+                 LBL_CHARS - (agents[i].provider ? 1 : 0), label, pal.bg);
       drawPaddedRight(SCR_W - PAD - AGE_CHARS * 8, y + 2, age, AGE_CHARS,
-                      dimmed ? pal.border : (two[i] ? col : pal.dim), pal.bg);
-      drawPadded(BAR + PAD, y + 19, two[i] ? agents[i].detail : "", DET_CHARS,
-                 dimmed ? pal.border : pal.dim, pal.bg);
+                      dimmed ? pal.border : col, pal.bg);
     }
+
     // Record what was PAINTED, so a tap maps to a row by the drawing rather
-    // than by recomputing the budget and hoping the two agree. Same reason the
-    // tmux sidebar records a row map instead of doing arithmetic on the click.
-    if (rowsDrawn < MAX_AGENTS) { rowTop[rowsDrawn] = y; rowBot[rowsDrawn] = y + h; rowsDrawn++; }
-    y += h;
+    // than by recomputing the layout.
+    if (rowsDrawn < MAX_AGENTS) { rowTop[rowsDrawn] = y; rowBot[rowsDrawn] = y + ROW1; rowsDrawn++; }
+    y += ROW1;
     drawn++;
   }
 
@@ -440,8 +460,7 @@ static void drawBody(bool dimmed, bool force) {
   if (drawn < nAgents) {
     char more[24];
     snprintf(more, sizeof(more), "+%d more", nAgents - drawn);
-    tft.setTextColor(pal.dim, pal.bg);
-    tft.drawString(more, BAR + PAD, y + 1, 2);
+    drawPadded(BAR + PAD, y + 1, more, 16, pal.dim, pal.bg);
   }
 
   if (nAgents == 0) {
@@ -673,6 +692,7 @@ void setup() {
   setBacklight(false);
 
   loadTouchCal();
+  loadDashToken();
   lastTouchMs = millis();
 
 #ifdef COLOUR_PROBE

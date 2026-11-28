@@ -118,6 +118,8 @@ function bearer(req) {
 }
 
 // --- the cache floor --------------------------------------------------------
+const seenDevices = new Set()
+
 let cache = null
 let cachedAt = 0
 // How many times the roster was actually recomputed since start. Served as
@@ -167,6 +169,14 @@ const server = http.createServer((req, res) => {
   if (url === '/health') return json(res, 200, { ok: true, device })
 
   if (url === '/agents') {
+    // Log each device the FIRST time it polls this process, and never again.
+    // Without it there is no way to tell which physical display holds which
+    // identity -- the token lives in NVS, so a display does not announce
+    // itself, and two CYDs are indistinguishable by their CH340 (serial 0).
+    if (!seenDevices.has(device)) {
+      seenDevices.add(device)
+      process.stdout.write(`[device] ${device} polling from ${req.socket.remoteAddress}\n`)
+    }
     const now = Date.now()
     const { agents, sourceAge } = roster(now)
     return json(res, 200, payload({
