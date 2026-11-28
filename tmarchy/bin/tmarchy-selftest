@@ -77,6 +77,10 @@ DEFAULT_DECOY_PATH="$TMUX_TMPDIR/tmux-$(id -u)/default"
 FAILED=0
 
 cleanup() {
+  # The dashboard service, if the section below got as far as starting one. A
+  # second `trap` would REPLACE this handler, so the kill lives here.
+  [ -n "${DASH_PID:-}" ] && kill "$DASH_PID" 2>/dev/null
+
   tmux -L "$SOCK" kill-server 2>/dev/null
   tmux -L "$OUTER_SOCK" kill-server 2>/dev/null
   tmux -L "$DECOY_SOCK" kill-server 2>/dev/null
@@ -104,6 +108,14 @@ fail() { printf '  FAIL %s\n       expected: %s\n       actual:   %s\n' "$1" "$2
 
 assert_eq() { # name expected actual
   [ "$2" = "$3" ] && pass "$1" || fail "$1" "$2" "$3"
+}
+
+assert_match() { # name extended-regex haystack
+  printf '%s' "$3" | grep -qE -- "$2" && pass "$1" || fail "$1" "match: $2" "$3"
+}
+
+assert_no_match() { # name extended-regex haystack
+  printf '%s' "$3" | grep -qE -- "$2" && fail "$1" "NO match: $2" "$3" || pass "$1"
 }
 
 # Captures tmarchy.tmux's own stdout/stderr so a noisy or erroring load can't
@@ -515,5 +527,96 @@ esac
 # prose, so it would have failed forever while the invariant was intact.
 assert_eq "bar.conf still shells out exactly once" "1" \
   "$(grep -v '^[[:space:]]*#' "$DIR/bar.conf" | grep -o '#(' | wc -l | tr -d ' ')"
+
+# --- tmarchy-dashboard ------------------------------------------------------
+# Two properties no unit test can reach: that the cache floor really floors
+# (the fork-storm invariant applied to HTTP), and that auth fails CLOSED.
+echo "dashboard service"
+
+DASH_DIR="$TMUX_TMPDIR/dash"
+mkdir -p "$DASH_DIR"
+DASH_TOKENS="$DASH_DIR/tokens.json"
+DASH_FW="$DASH_DIR/cyd.bin"
+# A palette file with a colour the FALLBACK never has. Using tokyo-night's own
+# #f7768e here would prove nothing: payload() falls back to that same value, so
+# a service that never read the file at all would still satisfy the assertion.
+DASH_STATE="$DASH_DIR/current.sh"
+printf "%s\n" "TMARCHY_WAIT='#abcdef'" "TMARCHY_BG='#123456'" > "$DASH_STATE"
+printf '%s\n' '{"t0k3n":{"device":"cyd-1"}}' > "$DASH_TOKENS"
+chmod 600 "$DASH_TOKENS"
+DASH_PORT=18787
+DASH="http://127.0.0.1:$DASH_PORT"
+GOOD=(-H "Authorization: Bearer t0k3n")
+code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+
+TMARCHY_DASHBOARD_PORT="$DASH_PORT" \
+TMARCHY_DASHBOARD_BIND=127.0.0.1 \
+TMARCHY_DASHBOARD_TOKENS="$DASH_TOKENS" \
+TMARCHY_DASHBOARD_MIN_INTERVAL=60000 \
+TMARCHY_DASHBOARD_FW="$DASH_FW" \
+TMARCHY_DASHBOARD_STATE="$DASH_STATE" \
+	"$DIR/bin/tmarchy-dashboard" > "$DASH_DIR/out.log" 2>&1 &
+DASH_PID=$!
+
+# Poll for the port rather than sleeping a fixed margin: never tune a timing
+# margin on an idle box. render_status above polls for the same reason.
+for _ in $(seq 1 50); do
+	curl -sf -o /dev/null "$DASH/health" "${GOOD[@]}" && break
+	sleep 0.1
+done
+
+assert_eq "a request with no token is refused" "401" "$(code "$DASH/agents")"
+assert_eq "a request with a wrong token is refused" "401" \
+	"$(code "$DASH/agents" -H 'Authorization: Bearer wrongtoken')"
+assert_eq "/health is token-gated too, not an open liveness probe" "401" \
+	"$(code "$DASH/health")"
+
+body="$(curl -s "$DASH/agents" "${GOOD[@]}")"
+assert_match "a good token gets the roster payload" '"counts"' "$body"
+assert_match "the payload carries source_age" '"source_age"' "$body"
+assert_match "the palette comes from the STATE FILE, not from the fallback" \
+	'"wait":"#abcdef"' "$body"
+
+log="$(/usr/bin/cat "$DASH_DIR/out.log")"
+assert_no_match "a refused token is never written to the log" 'wrongtoken' "$log"
+assert_match "but the refusal itself IS logged" 'refused' "$log"
+
+# The floor. With MIN_INTERVAL=60s two requests must report the SAME
+# generated_at, meaning the second was served from cache and nothing was
+# recomputed. Assert the reading is real FIRST: two empty strings compare
+# equal, so a dead service would otherwise satisfy this silently.
+gen() { curl -s "$DASH/agents" "${GOOD[@]}" |
+	sed -n 's/.*"generated_at":\([0-9]*\).*/\1/p'; }
+first="$(gen)"
+second="$(gen)"
+assert_match "the floor test read a real timestamp, not an empty string" \
+	'^[0-9]{10}$' "$first"
+# generated_at alone CANNOT see the floor: it is whole seconds, so two requests
+# in the same second are equal either way. X-Roster-Computations counts actual
+# recomputes, which is the invariant itself.
+comps() { curl -sD - -o /dev/null "$DASH/agents" "${GOOD[@]}" |
+	sed -n 's/^[Xx]-[Rr]oster-[Cc]omputations: *\([0-9]*\).*/\1/p' | tr -d '\r'; }
+c1="$(comps)"
+c2="$(comps)"
+assert_match "the recompute counter reports at least one REAL computation" \
+	'^[1-9][0-9]*$' "$c1"
+assert_eq "two requests inside the floor cause NO second recompute" "$c1" "$c2"
+assert_eq "two requests inside the floor are served from one computation" \
+	"$first" "$second"
+
+# Fail CLOSED: an unreadable token file denies, it does not wave everyone through.
+chmod 000 "$DASH_TOKENS"
+assert_eq "an unreadable token file denies every request" "401" \
+	"$(code "$DASH/agents" "${GOOD[@]}")"
+chmod 600 "$DASH_TOKENS"
+
+# Revocation with no restart, which is the whole reason the file is re-read
+# per request rather than memoized.
+printf '%s\n' '{}' > "$DASH_TOKENS"
+assert_eq "a revoked token stops working without restarting the service" "401" \
+	"$(code "$DASH/agents" "${GOOD[@]}")"
+printf '%s\n' '{"t0k3n":{"device":"cyd-1"}}' > "$DASH_TOKENS"
+assert_eq "and restoring it works again, so the refusal was the token not the service" \
+	"200" "$(code "$DASH/agents" "${GOOD[@]}")"
 
 exit "$FAILED"

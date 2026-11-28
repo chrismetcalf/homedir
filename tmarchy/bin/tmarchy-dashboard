@@ -1,0 +1,130 @@
+#!/usr/bin/env node
+// tmarchy-dashboard -- serves the agent roster to the ESP32 displays on the LAN.
+//
+//   GET /agents    -> the roster payload        (Authorization: Bearer <token>)
+//   GET /health    -> { ok, device }            (token-gated, like cardputer-bridge)
+//
+// WHY A LONG-LIVED PROCESS. The obvious version shells out to
+// `tmux-agents-rows --json` per request. At a 2s poll from three displays that
+// is a node spawn every ~700ms forever, which is the 2026-08-21 fork-storm
+// shape: 1,180 forks/sec at 73% idle CPU. The governing invariant in this repo
+// is that node runs at most once per interval. So this process holds the
+// roster and serves it from a cache with a floor -- any number of devices
+// polling at any rate cost at most one recompute per MIN_INTERVAL. Same
+// reasoning as tmarchy-tick-guard, which exists for exactly this.
+//
+// AUTH is lifted from /opt/otto/scripts/cardputer-bridge.js, which already
+// solved this for the Cardputer and the StickS3: per-device bearer tokens in
+// their own file, re-read per request so revoking takes effect without a
+// restart, failing CLOSED when the file is unreadable, and never logging the
+// token itself. The counter-example is in this house too -- the
+// smart-weather-clock serves an unauthenticated UI with its API key in the
+// page body, and ai-host-management writes both up as defects.
+//
+// This endpoint discloses agent labels and tool detail -- command text and
+// file paths -- to anything on the LAN holding a token. Set
+// TMARCHY_DASHBOARD_DETAIL=0 to serve names and states only.
+//
+// Run:  pm2 start bin/tmarchy-dashboard --name tmarchy-dashboard && pm2 save
+const http = require('http')
+const fs = require('fs')
+const path = require('path')
+const os = require('os')
+
+// realpathSync so the bin/ PATH symlink resolves to the real tmarchy tree.
+const HERE = path.dirname(fs.realpathSync(__filename))
+const { liveRoster } = require(path.join(HERE, '..', 'lib', 'roster'))
+const { payload, readPalette } = require(path.join(HERE, '..', 'lib', 'dashboard'))
+
+const PORT = parseInt(process.env.TMARCHY_DASHBOARD_PORT || '8787', 10)
+const BIND = process.env.TMARCHY_DASHBOARD_BIND || '0.0.0.0'
+const TOKENS = process.env.TMARCHY_DASHBOARD_TOKENS ||
+  path.join(os.homedir(), '.config', 'tmarchy', 'dashboard-tokens.json')
+const MIN_INTERVAL = parseInt(process.env.TMARCHY_DASHBOARD_MIN_INTERVAL || '2000', 10)
+const WANT_DETAIL = process.env.TMARCHY_DASHBOARD_DETAIL !== '0'
+const STATE = process.env.TMARCHY_DASHBOARD_STATE ||
+  path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'),
+    'tmarchy', 'current.sh')
+
+// --- auth -------------------------------------------------------------------
+// Re-read PER REQUEST on purpose: revoking a device must not need a restart.
+// Returns the device name for a valid token, else null. A missing, unreadable
+// or malformed file means NO valid tokens -- fail closed, never fail open.
+// Memoizing this would quietly break revocation, which is why there is an
+// assertion for it in tmarchy-selftest.
+function deviceFor(token) {
+  if (!token) return null
+  let map
+  try { map = JSON.parse(fs.readFileSync(TOKENS, 'utf8')) } catch { return null }
+  if (!map || typeof map !== 'object') return null
+  const entry = map[token]
+  if (!entry || typeof entry !== 'object') return null
+  return typeof entry.device === 'string' && entry.device ? entry.device : 'unnamed'
+}
+
+function bearer(req) {
+  const h = req.headers.authorization || ''
+  const m = /^Bearer\s+(.+)$/i.exec(h.trim())
+  return m ? m[1].trim() : ''
+}
+
+// --- the cache floor --------------------------------------------------------
+let cache = null
+let cachedAt = 0
+// How many times the roster was actually recomputed since start. Served as
+// X-Roster-Computations so the floor is ASSERTABLE: generated_at is whole
+// seconds, so two requests in the same second compare equal whether or not
+// anything was recomputed, which made the obvious assertion vacuous. It is
+// also the number you want when asking whether this service is the thing
+// forking on a busy box.
+let computations = 0
+function roster(now) {
+  if (cache && now - cachedAt < MIN_INTERVAL) return cache
+  cache = liveRoster({ now })
+  cachedAt = now
+  computations++
+  return cache
+}
+
+function json(res, code, body) {
+  const text = JSON.stringify(body)
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(text),
+    'cache-control': 'no-store',
+    'x-roster-computations': String(computations),
+  })
+  res.end(text)
+}
+
+const server = http.createServer((req, res) => {
+  const url = (req.url || '/').split('?')[0]
+  const device = deviceFor(bearer(req))
+
+  // Auth before routing, so no route can be reached unauthenticated by being
+  // added above the check later. /health included: an open liveness probe is
+  // still an oracle telling the LAN this service exists.
+  if (!device) {
+    // The token is NEVER echoed or logged -- only that one was refused.
+    process.stdout.write(`[auth] refused ${req.method} ${url}\n`)
+    return json(res, 401, { error: 'unauthorized' })
+  }
+  if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+
+  if (url === '/health') return json(res, 200, { ok: true, device })
+
+  if (url === '/agents') {
+    const now = Date.now()
+    const { agents, sourceAge } = roster(now)
+    return json(res, 200, payload({
+      agents, sourceAge, now, detail: WANT_DETAIL, palette: readPalette(STATE),
+    }))
+  }
+
+  return json(res, 404, { error: 'not found' })
+})
+
+server.listen(PORT, BIND, () => {
+  process.stdout.write(`tmarchy-dashboard on ${BIND}:${PORT}  tokens=${TOKENS}  ` +
+    `floor=${MIN_INTERVAL}ms  detail=${WANT_DETAIL}\n`)
+})
