@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# tmarchy-dashboard-flash -- compile here, flash there.
+#
+# cardy (M5Stack CardputerZero: a Pi CM0, Debian 13 arm64) is the jump host but
+# NOT the build host. It has 352 MB of RAM with about 99 MB available, and the
+# xtensa toolchain will thrash or OOM on that. So the compile happens on this
+# box and only the ~1 MB image crosses the wire.
+#
+# Reached as `cardy` over Tailscale rather than 192.168.1.117, because
+# ai-host-management/cardy/CLAUDE.md records no DHCP reservation for it. `pi` is
+# already in the dialout group, so flashing needs no sudo -- which matters,
+# because sudo on cardy prompts for a password that an agent cannot supply.
+#
+# After the first flash, OTA is the steady state: the service advertises
+# X-Latest-FW on every poll and the device pulls /firmware/cyd.bin itself. This
+# script is the bootstrap, and the last thing it does is publish the image it
+# just flashed so OTA serves the SAME build.
+#
+# PREREQUISITE, once per host (esptool is not installed on cardy, and Debian 13
+# is PEP-668 externally-managed so a bare pip3 install is refused):
+#
+#   ssh cardy 'pipx install esptool || pip3 install --user --break-system-packages esptool'
+#
+#   tmarchy-dashboard-flash                 # compile, flash, publish
+#   tmarchy-dashboard-flash --compile-only  # stop after building
+#   CYD_FLASH_HOST=other CYD_FLASH_PORT=/dev/ttyUSB1 tmarchy-dashboard-flash
+set -euo pipefail
+
+HOST="${CYD_FLASH_HOST:-cardy}"
+PORT="${CYD_FLASH_PORT:-/dev/ttyUSB0}"
+ENVNAME="${CYD_FLASH_ENV:-cyd}"
+PIO="${PIO_BIN:-$HOME/.local/bin/pio}"
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FW_DIR="$HERE/../firmware"
+BIN="$FW_DIR/.pio/build/$ENVNAME/firmware.bin"
+PUBLISH="${TMARCHY_DASHBOARD_FW:-$HOME/.local/share/tmarchy/firmware/cyd.bin}"
+
+die() { printf '\033[31mtmarchy-dashboard-flash:\033[0m %s\n' "$1" >&2; exit 1; }
+say() { printf '\033[36m==>\033[0m %s\n' "$1"; }
+
+# --- 1. secrets -------------------------------------------------------------
+[ -f "$FW_DIR/include/secrets.h" ] ||
+	die "no $FW_DIR/include/secrets.h — copy include/secrets.h.example and fill it in"
+
+if grep -q 'FILL-IN-YOUR' "$FW_DIR/include/secrets.h"; then
+	die "include/secrets.h still has FILL-IN-YOUR placeholders; set WIFI_SSID and WIFI_PASSWORD"
+fi
+
+# --- 2. compile -------------------------------------------------------------
+[ -x "$PIO" ] || die "no PlatformIO at $PIO (set PIO_BIN)"
+
+say "compiling $ENVNAME"
+# Remove any stale image FIRST, so a failed build cannot be mistaken for a
+# fresh one and flashed onto a device.
+rm -f "$BIN"
+"$PIO" run -d "$FW_DIR" -e "$ENVNAME"
+
+[ -s "$BIN" ] || die "the build produced no image at $BIN"
+say "built $(stat -c %s "$BIN") bytes, md5 $(md5sum "$BIN" | cut -d' ' -f1)"
+
+if [ "${1:-}" = "--compile-only" ]; then
+	say "--compile-only, stopping before the flash"
+	exit 0
+fi
+
+# --- 3. the jump host -------------------------------------------------------
+say "checking $HOST"
+ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" true 2>/dev/null ||
+	die "cannot reach $HOST over ssh (it is a Tailscale name; is the tailnet up?)"
+
+if ! ssh -o BatchMode=yes "$HOST" 'command -v esptool >/dev/null 2>&1 || command -v esptool.py >/dev/null 2>&1'; then
+	die "$HOST has no esptool. Run this once, then retry:
+    ssh $HOST 'pipx install esptool || pip3 install --user --break-system-packages esptool'"
+fi
+
+if ! ssh -o BatchMode=yes "$HOST" "test -e '$PORT'"; then
+	avail="$(ssh -o BatchMode=yes "$HOST" 'ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null' || true)"
+	die "$PORT is not present on $HOST. ${avail:+Found instead: $avail}${avail:-Nothing is plugged in.}
+    Plug the display into $HOST, or set CYD_FLASH_PORT."
+fi
+
+# --- 4. flash ---------------------------------------------------------------
+say "copying the image to $HOST"
+REMOTE="$(ssh -o BatchMode=yes "$HOST" 'mktemp /tmp/cyd-XXXXXX.bin')"
+# shellcheck disable=SC2064
+trap "ssh -o BatchMode=yes '$HOST' 'rm -f \"$REMOTE\"' 2>/dev/null || true" EXIT
+scp -q "$BIN" "$HOST:$REMOTE"
+
+say "flashing $PORT"
+ssh -o BatchMode=yes -t "$HOST" \
+	"esptool --chip esp32 --port '$PORT' --baud 460800 write_flash 0x10000 '$REMOTE'" ||
+	die "the flash failed. The device may be half-written: hold BOOT and retry before assuming hardware."
+
+# --- 5. publish the SAME build for OTA --------------------------------------
+# Last, and only after a successful flash: publishing a build that never made
+# it onto a device would have every OTHER display pull an untested image.
+mkdir -p "$(dirname "$PUBLISH")"
+cp "$BIN" "$PUBLISH"
+say "published $PUBLISH for OTA ($(md5sum "$PUBLISH" | cut -d' ' -f1))"
+say "done. Bump FW_VERSION in include/secrets.h and TMARCHY_DASHBOARD_FW_VERSION together for the next build."

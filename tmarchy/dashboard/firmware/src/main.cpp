@@ -24,6 +24,7 @@
 #include <ArduinoJson.h>
 #include <TFT_eSPI.h>
 #include "secrets.h"
+#include <Preferences.h>
 
 // ---- layout (see ../design/make-mocks.js) ----------------------------------
 #define SCR_W 240
@@ -43,6 +44,33 @@
 #define STALE_LINK_MS   15000   // no answer for this long -> NO LINK
 #define STALE_FAILS         3   // ...or this many consecutive failures
 #define STALE_SOURCE_S    120   // server's own data older than this -> SOURCE STALE
+
+// ---- the RGB LED (CYD, active LOW) ----------------------------------------
+// Red has exactly TWO meanings: an agent wants you, or the screen is lying to
+// you. Nothing else ever turns it red -- a red LED on a healthy system is a
+// claim the device cannot walk back, and after one of those you stop looking.
+#define LED_R 4
+#define LED_G 16
+#define LED_B 17
+
+// ---- backlight and touch --------------------------------------------------
+// Tier one needs NO calibration, because "was the screen touched" has no
+// coordinates: it works on every unit straight out of the box.
+#define BL_CHANNEL   0
+#define BL_FULL    255
+#define BL_DIM      18
+#define IDLE_MS 120000        // dim after two minutes of no touch
+#define EXPAND_MS 10000       // an expanded row collapses itself
+
+static Preferences prefs;
+static bool touchCalibrated = false;
+static uint32_t lastTouchMs = 0;
+static bool backlightDim = false;
+static int expanded = -1;             // which row is expanded, -1 for none
+static uint32_t expandedAtMs = 0;
+static int rowTop[MAX_AGENTS];        // y of each drawn row, for hit testing
+static int rowBot[MAX_AGENTS];
+static int rowsDrawn = 0;
 
 TFT_eSPI tft = TFT_eSPI();
 
@@ -80,6 +108,7 @@ struct Agent {
   char state[6];
   char label[COLS];
   char detail[COLS];
+  char pane[8];      // "%12", or empty for an agent with no pane
   long seconds;      // -1 means unknown; the server sends null for a provider
 };
 static Agent agents[MAX_AGENTS];
@@ -161,6 +190,7 @@ static bool fetchRoster() {
     snprintf(g.state, sizeof(g.state), "%s", a["state"] | "idle");
     snprintf(g.label, sizeof(g.label), "%s", a["label"] | "?");
     snprintf(g.detail, sizeof(g.detail), "%s", a["detail"] | "");
+    snprintf(g.pane, sizeof(g.pane), "%s", a["pane"] | "");
     g.seconds = a["seconds"].isNull() ? -1 : (long)(a["seconds"] | 0);
     nAgents++;
   }
@@ -204,6 +234,7 @@ static void drawBody(bool dimmed) {
   }
 
   int y = BODY_Y, drawn = 0;
+  rowsDrawn = 0;
   for (int i = 0; i < nAgents; i++) {
     int h = two[i] ? ROW2 : ROW1;
     // Reserve a line for "+N more" only when there will actually be one.
@@ -229,6 +260,10 @@ static void drawBody(bool dimmed) {
       tft.setTextColor(dimmed ? pal.border : pal.dim, pal.bg);
       tft.drawString(agents[i].detail, BAR + PAD, y + 19, 2);
     }
+    // Record what was PAINTED, so a tap maps to a row by the drawing rather
+    // than by recomputing the budget and hoping the two agree. Same reason the
+    // tmux sidebar records a row map instead of doing arithmetic on the click.
+    if (rowsDrawn < MAX_AGENTS) { rowTop[rowsDrawn] = y; rowBot[rowsDrawn] = y + h; rowsDrawn++; }
     y += h;
     drawn++;
   }
@@ -290,6 +325,91 @@ static void drawFooter(bool linkOk, uint32_t outageMs) {
   tft.setTextDatum(TL_DATUM);
 }
 
+// ---- the LED ---------------------------------------------------------------
+// Active LOW on this board: LOW lights the channel. CONFIRM THIS on the first
+// flash rather than trusting the comment -- if the LED is on when it should be
+// off, invert these two.
+static void setLed(bool anyWaiting, bool untrustworthy) {
+  bool red = anyWaiting || untrustworthy;
+  digitalWrite(LED_R, red ? LOW : HIGH);
+  digitalWrite(LED_G, HIGH);
+  digitalWrite(LED_B, HIGH);
+}
+
+// ---- touch -----------------------------------------------------------------
+// Calibration is PER UNIT and lives in NVS so it survives a reflash. Hold the
+// screen while booting to redo it. Without calibration the row-accurate tier
+// is simply off; the wake-on-any-touch tier still works, because it needs no
+// coordinates at all.
+static void loadTouchCal() {
+  prefs.begin("tmarchy", true);
+  size_t n = prefs.getBytesLength("touchcal");
+  if (n == sizeof(uint16_t) * 5) {
+    uint16_t cal[5];
+    prefs.getBytes("touchcal", cal, n);
+    tft.setTouch(cal);
+    touchCalibrated = true;
+  }
+  prefs.end();
+}
+
+static void calibrateTouch() {
+  uint16_t cal[5];
+  tft.fillScreen(pal.bg);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(pal.accent, pal.bg);
+  tft.drawString("touch each corner", SCR_W / 2, SCR_H / 2 - 20, 2);
+  tft.setTextColor(pal.dim, pal.bg);
+  tft.drawString("once per unit; kept in NVS", SCR_W / 2, SCR_H / 2 + 4, 2);
+  tft.setTextDatum(TL_DATUM);
+  tft.calibrateTouch(cal, pal.wait, pal.bg, 15);
+  prefs.begin("tmarchy", false);
+  prefs.putBytes("touchcal", cal, sizeof(cal));
+  prefs.end();
+  tft.setTouch(cal);
+  touchCalibrated = true;
+}
+
+static void setBacklight(bool dim) {
+  backlightDim = dim;
+  uint8_t duty = dim ? BL_DIM : BL_FULL;
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(TFT_BL, duty);          // core 3.x addresses the PIN
+#else
+  ledcWrite(BL_CHANNEL, duty);      // core 2.x addresses the CHANNEL
+#endif
+}
+
+// What a tap shows. NOT the untruncated detail: the server cut it to
+// DETAIL_COLS before it ever reached us, so there is no longer text here to
+// reveal. What the row cannot fit is the identity -- which pane, which
+// producer, and the age in seconds rather than rounded to "3m".
+static void drawExpanded(int i) {
+  int y = BODY_Y + 60;
+  tft.fillRect(0, y, SCR_W, 96, pal.bg);
+  tft.drawFastHLine(0, y, SCR_W, pal.accent);
+  tft.drawFastHLine(0, y + 95, SCR_W, pal.accent);
+
+  uint16_t col = colourFor(agents[i].state);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(col, pal.bg);
+  tft.drawString(agents[i].label, PAD, y + 6, 2);
+
+  char line[48];
+  tft.setTextColor(pal.fg, pal.bg);
+  snprintf(line, sizeof(line), "%s", agents[i].detail[0] ? agents[i].detail : "(no detail)");
+  tft.drawString(line, PAD, y + 26, 2);
+
+  tft.setTextColor(pal.dim, pal.bg);
+  if (agents[i].seconds < 0) snprintf(line, sizeof(line), "%s - age unknown", agents[i].state);
+  else snprintf(line, sizeof(line), "%s for %lds", agents[i].state, agents[i].seconds);
+  tft.drawString(line, PAD, y + 46, 2);
+
+  snprintf(line, sizeof(line), "pane %s", agents[i].pane[0] ? agents[i].pane : "-");
+  tft.drawString(line, PAD, y + 64, 2);
+  tft.drawString("tap again to close", PAD, y + 80, 2);
+}
+
 // ---- wiring ----------------------------------------------------------------
 static void splash(const char *msg) {
   tft.fillScreen(pal.bg);
@@ -307,8 +427,20 @@ void setup() {
 
   tft.init();
   tft.setRotation(0);            // portrait, 240x320
-  pinMode(TFT_BL, OUTPUT);
-  digitalWrite(TFT_BL, HIGH);
+
+  pinMode(LED_R, OUTPUT); pinMode(LED_G, OUTPUT); pinMode(LED_B, OUTPUT);
+  setLed(false, false);          // dark until we actually know something
+
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(TFT_BL, 5000, 8);
+#else
+  ledcSetup(BL_CHANNEL, 5000, 8);
+  ledcAttachPin(TFT_BL, BL_CHANNEL);
+#endif
+  setBacklight(false);
+
+  loadTouchCal();
+  lastTouchMs = millis();
 
   // A visible frame immediately: a blank screen during a slow DHCP lease is
   // indistinguishable from a device that failed to boot.
@@ -319,13 +451,46 @@ void setup() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   for (int i = 0; i < 60 && WiFi.status() != WL_CONNECTED; i++) delay(250);
 
+  // Held during boot: redo the per-unit calibration. Checked AFTER wifi so a
+  // finger resting on the panel at power-on does not trigger it.
+  uint16_t tx, ty;
+  if (tft.getTouchRawZ() > 500 || tft.getTouch(&tx, &ty)) calibrateTouch();
+
   splash(WiFi.status() == WL_CONNECTED ? "waiting for roster..." : "no wifi");
   lastOkMs = millis();
 }
 
 void loop() {
   static uint32_t lastPoll = 0;
+  static bool wasTouched = false;
   uint32_t now = millis();
+
+  // --- touch, tier one: ANY contact wakes the backlight. No coordinates, so
+  // no calibration, so this works on every unit out of the box. A tap that
+  // wakes the screen is CONSUMED -- you should not also hit a row by accident
+  // when all you wanted was to see it.
+  bool down = tft.getTouchRawZ() > 500;
+  if (down && !wasTouched) {
+    lastTouchMs = now;
+    if (backlightDim) {
+      setBacklight(false);
+    } else if (touchCalibrated) {
+      // --- tier two: which row was painted there. Hit-tested against the
+      // recorded geometry, never against a recomputed layout.
+      uint16_t tx, ty;
+      if (tft.getTouch(&tx, &ty)) {
+        int hit = -1;
+        for (int i = 0; i < rowsDrawn; i++) if (ty >= rowTop[i] && ty < rowBot[i]) hit = i;
+        expanded = (hit >= 0 && hit != expanded) ? hit : -1;
+        expandedAtMs = now;
+        if (expanded >= 0) drawExpanded(expanded); else lastPoll = 0;  // force a repaint
+      }
+    }
+  }
+  wasTouched = down;
+
+  if (expanded >= 0 && now - expandedAtMs > EXPAND_MS) { expanded = -1; lastPoll = 0; }
+  if (!backlightDim && now - lastTouchMs > IDLE_MS) setBacklight(true);
 
   if (now - lastPoll >= POLL_MS) {
     lastPoll = now;
@@ -345,6 +510,14 @@ void loop() {
       drawFooter(linkOk, outage);
       return;
     }
+
+    // The LED carries the same two facts as the screen's red, from across the
+    // room: something wants you, or what you are looking at cannot be trusted.
+    setLed(cWait > 0, !linkOk || sourceAge > STALE_SOURCE_S);
+
+    // An expanded row owns the screen until it closes; repainting under it
+    // would leave half an overlay.
+    if (expanded >= 0) { drawFooter(linkOk, outage); return; }
 
     drawHeader();
     drawBody(!linkOk);
