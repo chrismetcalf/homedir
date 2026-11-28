@@ -130,6 +130,40 @@ function laneSince(sup, state) {
   return Number.isFinite(sup.startedAt) ? sup.startedAt : null
 }
 
+// LAST RESORT for a goal whose container is gone. fleetStatus() projects only
+// `status` and `objective` for an `absent` lane, so laneSince has nothing to
+// read and a goal that has been waiting on you for five days reports no age at
+// all -- which is exactly the row most worth a number, since the ones still
+// running are the ones not blocked on you.
+//
+// `updated` is the goal RECORD's last write, NOT the moment it entered the
+// wait, and the difference is real: an unrelated write -- a schedule-state
+// update, say -- resets it and the age then reads younger than the wait
+// actually is. So this sits BELOW every supervisor timestamp and can never
+// override one. The looseness buys "5d" in place of "-", and the direction of
+// the error is the safe one: it under-states how long you have been ignoring
+// something, never over-states it.
+//
+// `lastQuestion` would be the semantically exact field and is not usable: it
+// holds the question TEXT, with no timestamp beside it.
+function goalRegistrySince(slug) {
+  // The slug becomes a path component. Registry files are named after the
+  // slug, so anything that is not slug-shaped must not be able to walk out of
+  // that directory. EXCLUDING THE SEPARATOR is what does that work: a bare
+  // `..` is harmless here, since the name is built as `${slug}.json` and comes
+  // out as the literal file `...json`. The leading-character rule is tidiness,
+  // not the guard -- measured, by sabotaging each half separately.
+  if (typeof slug !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug)) return null
+  try {
+    const rec = JSON.parse(fs.readFileSync(
+      path.join(OTTO, 'data', 'goal-registry', `${slug}.json`), 'utf8'))
+    const t = Date.parse(rec && rec.updated)
+    return Number.isFinite(t) ? t : null
+  } catch {
+    return null // no record, unreadable, or a date nobody can parse
+  }
+}
+
 // --- reading otto -----------------------------------------------------------
 
 function ottoLibs() {
@@ -161,7 +195,7 @@ async function collect(libs) {
       const state = goalState(lane)
       if (!state) continue
       out.push({
-        since: laneSince(lane.sup, state),
+        since: laneSince(lane.sup, state) ?? goalRegistrySince(lane.slug),
         key: agentKey('goal', lane.slug),
         label: `${ICON_REALTIME} ${shortLabel(lane.slug)}`,
         state,
