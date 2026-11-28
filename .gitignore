@@ -89,3 +89,7 @@ bin/nvim
 .config/rtv
 .config/xm1
 .xmonad/xmonad-arm-linux
+
+# The CYD display firmware: wifi credentials and this device's bearer token.
+# secrets.h.example is the committed template.
+tmarchy/dashboard/firmware/secrets.h

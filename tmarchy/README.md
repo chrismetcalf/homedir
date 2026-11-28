@@ -221,6 +221,36 @@ bar tint and the screensaver already use. `subagents`, `pane`, `agentType` and
 Otto's goal and realtime containers into this shape and is run once a minute
 by cron.
 
+### The merged view is `lib/roster.js`
+
+`readProviders()` is the raw source for drop-directory agents, and `scout.js`
+is the raw source for agents with a pane. **Neither is the whole list.**
+`lib/roster.js` `liveRoster()` is, and anything that wants to answer "is
+anything waiting on me" should use it.
+
+That file exists because the two sources had no merged view and only
+`bin/tmarchy-saver` concatenated them. On 2026-11-28 an otto goal agent sat in
+`wait` while `@bar-agents` reported "1 busy" and the sidebar's `@agents-rows`
+listed five panes, none waiting — an agent was waiting on a human and both
+surfaces a human looks at said otherwise.
+
+Two things are still true and worth knowing:
+
+- **The bar's `segments.d/agents.js` counts WINDOWS**, deliberately, so that
+  its number matches the number of tinted tabs you would go looking at.
+  Provider agents have no window, so the bar still does not see them. Closing
+  that is a separate decision about what the bar's number means, not a bug in
+  the segment.
+- **`bin/tmux-agents-rows` reads `status.json` on a third path of its own**, so
+  it lists agents `paneRows()` drops — measured the same day, `liveRoster()`
+  reported 2 agents where `--json` reported 6, the difference being panes whose
+  scout session has ended but which are still `idle`.
+
+A provider agent carries **no timestamp**, and `roster.js` does not invent one:
+`since` and `seconds` stay `null`, and `compareAgents` sorts a null age last
+within its state group, so "we do not know" never outranks "has waited eight
+minutes".
+
 ### Icons
 
 The panel's leading glyph is resolved by `iconFor()`: the agent's own `icon`,

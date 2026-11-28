@@ -657,4 +657,34 @@ DASH_MD5B="$(printf 'SECONDBUILD' | md5sum | cut -d' ' -f1)"
 assert_match "republishing changes the advertised md5, so a device sees build two" \
 	"^[Xx]-[Ff][Ww]-[Mm][Dd]5: $DASH_MD5B\$" "$(hdr)"
 
+# --- tmarchy-dashboard: wiring ----------------------------------------------
+# Structural, because a unit test of a module says nothing about whether the
+# thing is reachable or whether the secret is ignored.
+echo "dashboard wiring"
+
+assert_eq "bin/tmarchy-dashboard is the committed PATH symlink, like bin/tmarchy-theme" \
+	"../tmarchy/bin/tmarchy-dashboard" "$(readlink "$DIR/../bin/tmarchy-dashboard")"
+
+if [ -x "$DIR/bin/tmarchy-dashboard" ]; then
+	pass "the service is executable"
+else
+	fail "the service is executable" "executable" "not executable"
+fi
+
+# git check-ignore exits 0 only when the path really is ignored, so this is a
+# positive assertion about the rule and not a grep of the file's text.
+if git -C "$DIR/.." check-ignore -q tmarchy/dashboard/firmware/secrets.h; then
+	pass "the firmware's wifi credentials and token are gitignored"
+else
+	fail "the firmware's wifi credentials and token are gitignored" "ignored" "TRACKED"
+fi
+
+assert_eq "the committed template that replaces secrets.h is present" "yes" \
+	"$([ -f "$DIR/dashboard/firmware/secrets.h.example" ] && echo yes || echo no)"
+
+# The mocks are the thing the firmware is checked against, so a missing or
+# unrunnable generator means the review artifact has rotted.
+assert_eq "all five design mocks are present" "5" \
+	"$(ls "$DIR"/dashboard/design/state-*.svg 2>/dev/null | wc -l | tr -d ' ')"
+
 exit "$FAILED"
