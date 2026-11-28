@@ -42,8 +42,15 @@
 #define COLS       31      // DETAIL_COLS (30) + NUL
 #define POLL_MS          2000
 #define STALE_LINK_MS   15000   // no answer for this long -> NO LINK
-#define STALE_FAILS         3   // ...or this many consecutive failures
-#define STALE_SOURCE_S    120   // server's own data older than this -> SOURCE STALE
+// Eight, not three. Measured on the first unit at RSSI -84 dBm: three of four
+// fetches timed out before one succeeded, so a three-failure rule flashed NO
+// LINK constantly while the data was fine. Time is the honest measure of "you
+// should not trust this screen"; a failure count is a noisy proxy for it, so
+// this is only a backstop and cannot fire before STALE_LINK_MS does.
+#define STALE_FAILS         8
+// Age past which the footer tints the reading amber. NOT a warning threshold --
+// see the note on SOURCE STALE in loop().
+#define SOURCE_OLD_S      300
 
 // ---- the RGB LED (CYD, active LOW) ----------------------------------------
 // Red has exactly TWO meanings: an agent wants you, or the screen is lying to
@@ -72,7 +79,45 @@ static int rowTop[MAX_AGENTS];        // y of each drawn row, for hit testing
 static int rowBot[MAX_AGENTS];
 static int rowsDrawn = 0;
 
+// ---- flicker --------------------------------------------------------------
+// Every band used to fillRect itself and redraw unconditionally on each poll,
+// which is a visible flash twice a second. Two changes between them remove it:
+//
+//  1. Text is drawn PADDED to a fixed character width with an opaque
+//     background, so a redraw overwrites exactly the pixels the previous one
+//     covered and no fillRect is needed to clear stale glyphs.
+//  2. Each row, and each band, carries a signature of what it last drew. An
+//     unchanged row is not touched at all -- and because ages are coarse
+//     ("3m" holds for a minute) most rows are unchanged between polls.
+#define LBL_CHARS 23
+#define AGE_CHARS  5
+#define DET_CHARS 29
+static char prevRowSig[MAX_AGENTS][72];
+static char prevHeadSig[48];
+static char prevFootSig[48];
+static int prevRowsDrawn = -1;
+
 TFT_eSPI tft = TFT_eSPI();
+
+static void drawPadded(int x, int y, const char *text, int width,
+                       uint16_t fg, uint16_t bg) {
+  char buf[64];
+  if (width > (int)sizeof(buf) - 1) width = sizeof(buf) - 1;
+  snprintf(buf, sizeof(buf), "%-*.*s", width, width, text ? text : "");
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(fg, bg);
+  tft.drawString(buf, x, y, 2);
+}
+
+static void drawPaddedRight(int x, int y, const char *text, int width,
+                            uint16_t fg, uint16_t bg) {
+  char buf[64];
+  if (width > (int)sizeof(buf) - 1) width = sizeof(buf) - 1;
+  snprintf(buf, sizeof(buf), "%*.*s", width, width, text ? text : "");
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(fg, bg);
+  tft.drawString(buf, x, y, 2);
+}
 
 // ---- palette ---------------------------------------------------------------
 // Served by the API so nothing is compiled in and `tmarchy-theme sync` moves
@@ -208,24 +253,24 @@ static bool fetchRoster() {
 }
 
 // ---- draw ------------------------------------------------------------------
-static void drawHeader() {
-  tft.fillRect(0, 0, SCR_W, HEAD, pal.bg);
-  tft.setTextDatum(TL_DATUM);
-  tft.setTextColor(pal.accent, pal.bg);
-  tft.drawString("AGENTS", PAD, 4, 2);
-
+static void drawHeader(bool force) {
   char buf[40];
+  snprintf(buf, sizeof(buf), "%d WAIT  %d BUSY  %d IDLE", cWait, cBusy, cDone + cIdle);
+  if (!force && !strcmp(buf, prevHeadSig)) return;      // nothing to repaint
+  snprintf(prevHeadSig, sizeof(prevHeadSig), "%s", buf);
+
+  if (force) {
+    tft.fillRect(0, 0, SCR_W, HEAD, pal.bg);
+    drawPadded(PAD, 4, "AGENTS", 10, pal.accent, pal.bg);
+    tft.drawFastHLine(0, HEAD, SCR_W, pal.border);
+  }
   // The counts line is the summary you read from across the desk, so it takes
   // the wait colour whenever anything is waiting.
-  snprintf(buf, sizeof(buf), "%d WAIT  %d BUSY  %d IDLE", cWait, cBusy, cDone + cIdle);
-  tft.setTextColor(cWait ? pal.wait : pal.dim, pal.bg);
-  tft.drawString(buf, PAD, 21, 2);
-
-  tft.drawFastHLine(0, HEAD, SCR_W, pal.border);
+  drawPadded(PAD, 21, buf, 28, cWait ? pal.wait : pal.dim, pal.bg);
 }
 
-static void drawBody(bool dimmed) {
-  tft.fillRect(0, BODY_Y, SCR_W, BODY_H, pal.bg);
+static void drawBody(bool dimmed, bool force) {
+  if (force) tft.fillRect(0, BODY_Y, SCR_W, BODY_H, pal.bg);
 
   // AGENTS FIRST, DETAILS WITH THE LEFTOVERS. One line per agent is committed
   // before any second line, so a crowded screen loses detail, never an agent.
@@ -255,20 +300,25 @@ static void drawBody(bool dimmed) {
     uint16_t label = two[i] ? pal.fg : pal.dim;
     if (dimmed) { col = pal.border; label = pal.border; }
 
-    tft.fillRect(0, y + 1, BAR, h - 2, col);
-    tft.setTextColor(label, pal.bg);
-    tft.drawString(agents[i].label, BAR + PAD, y + 2, 2);
-
     char age[8];
     ageText(agents[i].seconds, age, sizeof(age));
-    tft.setTextDatum(TR_DATUM);
-    tft.setTextColor(dimmed ? pal.border : (two[i] ? col : pal.dim), pal.bg);
-    tft.drawString(age, SCR_W - PAD, y + 2, 2);
-    tft.setTextDatum(TL_DATUM);
 
-    if (two[i]) {
-      tft.setTextColor(dimmed ? pal.border : pal.dim, pal.bg);
-      tft.drawString(agents[i].detail, BAR + PAD, y + 19, 2);
+    // Everything this row's pixels depend on. If it is unchanged the row is
+    // left alone, which is what removes the twice-a-second flash.
+    char sig[72];
+    snprintf(sig, sizeof(sig), "%d|%s|%s|%s|%s|%d", two[i] ? 2 : 1,
+             agents[i].state, agents[i].label, age,
+             two[i] ? agents[i].detail : "", dimmed ? 1 : 0);
+    bool changed = force || strcmp(sig, prevRowSig[drawn]) != 0;
+    snprintf(prevRowSig[drawn], sizeof(prevRowSig[0]), "%s", sig);
+
+    if (changed) {
+      tft.fillRect(0, y + 1, BAR, h - 2, col);
+      drawPadded(BAR + PAD, y + 2, agents[i].label, LBL_CHARS, label, pal.bg);
+      drawPaddedRight(SCR_W - PAD - AGE_CHARS * 8, y + 2, age, AGE_CHARS,
+                      dimmed ? pal.border : (two[i] ? col : pal.dim), pal.bg);
+      drawPadded(BAR + PAD, y + 19, two[i] ? agents[i].detail : "", DET_CHARS,
+                 dimmed ? pal.border : pal.dim, pal.bg);
     }
     // Record what was PAINTED, so a tap maps to a row by the drawing rather
     // than by recomputing the budget and hoping the two agree. Same reason the
@@ -278,6 +328,7 @@ static void drawBody(bool dimmed) {
     drawn++;
   }
 
+  if (drawn != prevRowsDrawn) { prevRowsDrawn = drawn; }
   if (drawn < nAgents) {
     char more[24];
     snprintf(more, sizeof(more), "+%d more", nAgents - drawn);
@@ -311,13 +362,7 @@ static void drawWarning(const char *title, const char *sub) {
   tft.setTextDatum(TL_DATUM);
 }
 
-static void drawFooter(bool linkOk, uint32_t outageMs) {
-  tft.fillRect(0, SCR_H - FOOT, SCR_W, FOOT, pal.bg);
-  tft.drawFastHLine(0, SCR_H - FOOT, SCR_W, pal.border);
-
-  tft.setTextDatum(TL_DATUM);
-  tft.setTextColor(pal.dim, pal.bg);
-  tft.drawString(DASH_HOST, PAD, SCR_H - FOOT + 6, 2);
+static void drawFooter(bool linkOk, uint32_t outageMs, bool force) {
 
   // The age of the DATA, not the time of the last repaint. The whole point is
   // that a frozen screen cannot look current.
@@ -326,13 +371,23 @@ static void drawFooter(bool linkOk, uint32_t outageMs) {
   else if (sourceAge < 0) snprintf(right, sizeof(right), "age ?");
   else snprintf(right, sizeof(right), "%lds", sourceAge);
 
-  uint16_t dot = linkOk ? (sourceAge >= 0 && sourceAge <= STALE_SOURCE_S ? pal.done : pal.busy)
-                        : pal.wait;
+  uint16_t dot = !linkOk ? pal.wait
+               : sourceAge < 0 ? pal.wait
+               : sourceAge > SOURCE_OLD_S ? pal.busy
+               : pal.done;
+  char sig[48];
+  snprintf(sig, sizeof(sig), "%s|%u", right, (unsigned)dot);
+  if (!force && !strcmp(sig, prevFootSig)) return;
+  snprintf(prevFootSig, sizeof(prevFootSig), "%s", sig);
+
+  if (force) {
+    tft.fillRect(0, SCR_H - FOOT, SCR_W, FOOT, pal.bg);
+    tft.drawFastHLine(0, SCR_H - FOOT, SCR_W, pal.border);
+    drawPadded(PAD, SCR_H - FOOT + 6, DASH_HOST, 16, pal.dim, pal.bg);
+  }
   tft.fillCircle(SCR_W - PAD - 42, SCR_H - FOOT + 13, 3, dot);
-  tft.setTextDatum(TR_DATUM);
-  tft.setTextColor(dot, pal.bg);
-  tft.drawString(right, SCR_W - PAD, SCR_H - FOOT + 6, 2);
-  tft.setTextDatum(TL_DATUM);
+  drawPaddedRight(SCR_W - PAD - AGE_CHARS * 8, SCR_H - FOOT + 6, right,
+                  AGE_CHARS + 3, dot, pal.bg);
 }
 
 // ---- the LED ---------------------------------------------------------------
@@ -420,6 +475,63 @@ static void drawExpanded(int i) {
   tft.drawString("tap again to close", PAD, y + 80, 2);
 }
 
+#ifdef COLOUR_PROBE
+// A STATIC test card: all four candidate transforms on screen at once, so the
+// answer is "quadrant N" with nothing left to misread.
+//
+// The earlier version cycled every 6 seconds and that was the mistake -- every
+// report described a different frame than the one I thought, and "primaries
+// look right but the background is light grey" is self-contradictory for any
+// single transform. Nothing cycles here.
+//
+// Both transforms are applied in SOFTWARE, with the panel left in whatever
+// state the driver set. That is what lets all four coexist: panel inversion is
+// a global command and cannot differ per quadrant. Whichever quadrant reads
+// correctly names the compensation the panel needs, which maps to the flags:
+//
+//   1 plain     -> leave both flags as they are
+//   2 invert    -> flip TFT_INVERSION_ON/OFF
+//   3 swap      -> flip TFT_RGB_ORDER
+//   4 inv+swap  -> flip BOTH
+static uint16_t xf(int mode, uint8_t r, uint8_t g, uint8_t b) {
+  if (mode & 1) { r = 255 - r; g = 255 - g; b = 255 - b; }
+  if (mode & 2) { uint8_t t = r; r = b; b = t; }
+  return tft.color565(r, g, b);
+}
+
+static void colourProbe() {
+  const char *names[4] = {"1 plain", "2 invert", "3 swap", "4 inv+swap"};
+  tft.fillScreen(TFT_BLACK);
+
+  for (int q = 0; q < 4; q++) {
+    int ox = (q % 2) * 120;
+    int oy = (q / 2) * 160;
+
+    // The near-black ground, which is the thing that has to look near-black.
+    tft.fillRect(ox, oy, 120, 160, xf(q, 0x1a, 0x1b, 0x26));
+    tft.drawRect(ox, oy, 120, 160, tft.color565(0x80, 0x80, 0x80));
+
+    tft.setTextDatum(TL_DATUM);
+    tft.setTextColor(xf(q, 0xc0, 0xca, 0xf5), xf(q, 0x1a, 0x1b, 0x26));
+    tft.drawString(names[q], ox + 5, oy + 4, 2);
+
+    struct { const char *t; uint8_t r, g, b; } sw[] = {
+      {"R", 0xff, 0x00, 0x00}, {"G", 0x00, 0xff, 0x00}, {"B", 0x00, 0x00, 0xff},
+      {"wait", 0xf7, 0x76, 0x8e}, {"accent", 0x7a, 0xa2, 0xf7},
+    };
+    int y = oy + 24;
+    for (auto &c : sw) {
+      tft.fillRect(ox + 5, y, 44, 24, xf(q, c.r, c.g, c.b));
+      tft.setTextColor(xf(q, 0xc0, 0xca, 0xf5), xf(q, 0x1a, 0x1b, 0x26));
+      tft.drawString(c.t, ox + 54, y + 5, 2);
+      y += 26;
+    }
+  }
+  // Nothing after this: the card is static on purpose.
+  while (true) delay(1000);
+}
+#endif
+
 // ---- wiring ----------------------------------------------------------------
 static void splash(const char *msg) {
   tft.fillScreen(pal.bg);
@@ -454,6 +566,10 @@ void setup() {
 
   loadTouchCal();
   lastTouchMs = millis();
+
+#ifdef COLOUR_PROBE
+  colourProbe();                 // never returns
+#endif
 
   // A visible frame immediately: a blank screen during a slow DHCP lease is
   // indistinguishable from a device that failed to boot.
@@ -560,32 +676,51 @@ void loop() {
 
     if (!everOk) {
       splash(linkOk ? "waiting for roster..." : "cannot reach server");
-      drawFooter(linkOk, outage);
+      drawFooter(linkOk, outage, true);
       return;
     }
 
     // The LED carries the same two facts as the screen's red, from across the
     // room: something wants you, or what you are looking at cannot be trusted.
-    setLed(cWait > 0, !linkOk || sourceAge > STALE_SOURCE_S);
+    // Untrustworthy means the LINK is down, or the server cannot read scout at
+    // all. NOT "the data is old" -- see below.
+    setLed(cWait > 0, !linkOk || sourceAge < 0);
 
     // An expanded row owns the screen until it closes; repainting under it
     // would leave half an overlay.
-    if (expanded >= 0) { drawFooter(linkOk, outage); return; }
+    if (expanded >= 0) { drawFooter(linkOk, outage, false); return; }
 
-    drawHeader();
-    drawBody(!linkOk);
+    // A full repaint only on the FIRST frame after the splash, or when the
+    // warning state flips -- anything that moves pixels a signature cannot
+    // describe. Otherwise each band decides for itself whether it changed,
+    // which is what stops the twice-a-second flash.
+    static bool wasLinkOk = true;
+    static bool painted = false;
+    bool force = !painted || linkOk != wasLinkOk;
+    painted = true;
+    wasLinkOk = linkOk;
+
+    drawHeader(force);
+    drawBody(!linkOk, force);
     if (!linkOk) {
       char sub[40];
       snprintf(sub, sizeof(sub), "no answer for %lus", (unsigned long)(outage / 1000));
       drawWarning("NO LINK", sub);
-    } else if (sourceAge > STALE_SOURCE_S) {
-      // The link is fine and the service answered -- scout stopped. Without
-      // this the device would draw a frozen roster as the current one.
-      char sub[40];
-      snprintf(sub, sizeof(sub), "scout last wrote %lds ago", sourceAge);
-      drawWarning("SOURCE STALE", sub);
+    } else if (sourceAge < 0) {
+      // SOURCE STALE fires only when the server says it CANNOT READ scout at
+      // all, never because the data is merely old.
+      //
+      // Measured 2026-11-28: scout rewrites status.json only on agent hook
+      // events, so its age climbs without bound whenever your agents are
+      // quiet -- sampled 1s -> 76s and still rising over a 90s idle window. No
+      // time threshold can tell "scout is broken" from "nothing has happened",
+      // and a warning that fires every couple of minutes on a healthy desk
+      // teaches you to ignore the one that matters. The age is still shown in
+      // the footer, tinted amber past SOURCE_OLD_S, which is information
+      // without being an alarm.
+      drawWarning("NO SOURCE", "server cannot read scout");
     }
-    drawFooter(linkOk, outage);
+    drawFooter(linkOk, outage, force);
   }
 
   delay(25);

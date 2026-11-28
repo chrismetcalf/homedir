@@ -118,6 +118,47 @@ and confirm the controller per unit.
 After the first flash, OTA is the steady state: one physical visit per device,
 ever.
 
+## This panel, measured
+
+Run `pio run -e cyd-probe` and flash it (`CYD_FLASH_ENV=cyd-probe
+tools/tmarchy-dashboard-flash`) on any new unit. It draws a **static** card of
+four labelled quadrants — plain, invert, swap, inv+swap — each with R/G/B
+swatches over the real background colour. Whichever quadrant reads correctly
+names the compensation the panel needs:
+
+| Quadrant | Change |
+| --- | --- |
+| 1 plain | leave both flags as they are |
+| 2 invert | flip `TFT_INVERSION_ON`/`OFF` |
+| 3 swap | flip `TFT_RGB_ORDER` |
+| 4 inv+swap | flip both |
+
+**Do not try to deduce this from how a colour looks.** Inversion and channel
+order each move several colours at once and the two can cancel, so "the heading
+looks orange" is consistent with more than one wiring — and under wrong
+inversion the palette lands in muddy olives that are genuinely hard to name. I
+burned three flashes proving that before writing the card. An earlier version
+of the probe *cycled* every six seconds, which was worse than useless: every
+report described a different frame than I assumed. It is static on purpose.
+
+The first unit (2026-11-28) answered quadrant 1 against
+`TFT_INVERSION_ON` + `TFT_RGB_ORDER=TFT_RGB`, which is what `env:cyd` now
+carries.
+
+## Serial
+
+The firmware logs boot, the wifi outcome with IP and RSSI, the disconnect
+**reason** code on failure, and every fetch result:
+
+```sh
+ssh cardy 'stty -F /dev/ttyUSB0 115200 raw -echo; cat /dev/ttyUSB0'
+```
+
+`WiFi.status()` collapses a wrong passphrase and an absent SSID into the same
+6 (`WL_DISCONNECTED`); the reason code is what separates them — 15 is a 4-way
+handshake timeout, i.e. the passphrase is wrong. That one line found a typo'd
+password in seconds that was otherwise invisible from a 2.8" screen.
+
 ## design/
 
 `make-mocks.js` generates the five SVG mocks the firmware is checked against,
