@@ -18,7 +18,7 @@
 // mergeRoster is PURE -- it takes data, never sources -- so the suite exercises
 // every merge case with no tmux server and no real drop directory. liveRoster
 // is the thin impure gatherer that feeds it.
-const { compareAgents, flattenDetail, scoutRows } = require('./scout')
+const { compareAgents, flattenDetail, scoutRows, statusAge } = require('./scout')
 const { readProviders } = require('./agents')
 const { tmux } = require('./tmux')
 
@@ -104,13 +104,11 @@ function liveRoster({ now = Date.now() } = {}) {
 
   const agents = mergeRoster({ panes, providers, windowNames, now })
 
-  // How fresh the freshest thing we know is, so a frozen status.json cannot be
-  // served as a confident "all idle". null means we have no timestamped agent
-  // at all, which a consumer must render as "unknown" and never as "just now".
-  const newest = agents.reduce((m, a) => (a.since && a.since > m ? a.since : m), 0)
-  const sourceAge = newest ? Math.max(0, Math.floor((now - newest) / 1000)) : null
-
-  return { agents, sourceAge }
+  // How long since scout WROTE its state, so a frozen status.json cannot be
+  // served as a confident "all idle". Measured live at 1346s on a healthy box
+  // when this was the age of the newest state TRANSITION instead -- which
+  // would have had every display crying stale on a quiet afternoon.
+  return { agents, sourceAge: statusAge({ now }) }
 }
 
 module.exports = { mergeRoster, liveRoster, labelFor }

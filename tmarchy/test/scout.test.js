@@ -536,3 +536,56 @@ test('flattenDetail is exported and replaces control bytes rather than deleting 
   assert.strictEqual(flatten('a\u001fb'), 'a b',
     'the row separator itself must not survive inside a field')
 })
+
+// --- freshness --------------------------------------------------------------
+// statusAge answers "how long since scout WROTE its state", which is NOT the
+// same as "how long since an agent changed state". Measuring the latter read
+// 1346s on a healthy box with nothing happening, which would have had every
+// display declaring the data stale on a quiet afternoon.
+const { statusAge } = require('../lib/scout')
+
+test('statusAge reads the state file own lastUpdated', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scout-age-'))
+  const f = path.join(dir, 'status.json')
+  const now = 1700000000000
+  fs.writeFileSync(f, JSON.stringify({ lastUpdated: now - 42000, sessions: [] }))
+  assert.strictEqual(statusAge({ now, file: f }), 42,
+    'statusAge must report seconds since the file said it was last written')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('statusAge does NOT measure how long ago an agent changed state', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scout-age-'))
+  const f = path.join(dir, 'status.json')
+  const now = 1700000000000
+  // Written just now, but the only session changed state an hour ago. A quiet
+  // healthy system looks exactly like this, and must read FRESH.
+  fs.writeFileSync(f, JSON.stringify({
+    lastUpdated: now - 1000,
+    sessions: [{ state: 'busy', lastUpdated: now - 3600000 }],
+  }))
+  assert.strictEqual(statusAge({ now, file: f }), 1,
+    'a freshly written file with an old transition is FRESH, not an hour stale')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('statusAge falls back to the mtime when lastUpdated is absent', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scout-age-'))
+  const f = path.join(dir, 'status.json')
+  fs.writeFileSync(f, JSON.stringify({ sessions: [] }))
+  const got = statusAge({ file: f })
+  assert.ok(got !== null && got < 5,
+    'a file with no lastUpdated must still report a fresh age from its mtime')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('statusAge is null when the state file cannot be read at all', () => {
+  assert.strictEqual(statusAge({ file: '/nonexistent/status.json' }), null,
+    'unknown freshness must be null, never 0, which would read as "written just now"')
+})
+
+test('liveRoster takes its freshness from statusAge, not from the newest transition', () => {
+  const src = fs.readFileSync(require.resolve('../lib/roster'), 'utf8')
+  assert.ok(/sourceAge: statusAge\(/.test(src),
+    'deriving sourceAge from agent timestamps makes a quiet healthy system look stale')
+})

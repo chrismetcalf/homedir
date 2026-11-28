@@ -242,7 +242,7 @@ function computeScoutStates() {
     return null // scout is there but its libraries would not load
   }
 
-  const statusFile = path.join(process.env.HOME || '', '.tmux-scout/status.json')
+  const statusFile = statusPath()
   let cached
   try {
     cached = sync.run(statusFile)
@@ -399,6 +399,34 @@ function scoutSubagents() {
 // bin/tmux-files lesson, where a path's control bytes had to be stripped before
 // they reached a header.
 const AGENT_RS = '\x1f'
+// scout's own state file, and how fresh it is. One home for the path, because
+// a second copy is a second thing to fix the day scout moves it.
+function statusPath(home) {
+  return path.join(home || process.env.HOME || '', '.tmux-scout/status.json')
+}
+
+// Seconds since scout last WROTE its state, or null when that cannot be known.
+//
+// This is the freshness signal, and it is deliberately not "how long since an
+// agent last changed state". Those differ: on a healthy box where nothing has
+// happened for an hour the newest state transition is an hour old while the
+// file is milliseconds old. Using the transition age would make any consumer
+// declare the data stale on a perfectly healthy quiet system -- which is worse
+// than useless, because the one thing a staleness warning must not do is cry
+// wolf. It reads the file's own lastUpdated, falling back to its mtime.
+function statusAge({ now = Date.now(), file } = {}) {
+  const f = file || statusPath()
+  let stamp = 0
+  try {
+    const doc = JSON.parse(fs.readFileSync(f, 'utf8'))
+    if (Number.isFinite(doc && doc.lastUpdated)) stamp = doc.lastUpdated
+  } catch { /* unreadable or unparseable -- fall through to the mtime */ }
+  if (!stamp) {
+    try { stamp = fs.statSync(f).mtimeMs } catch { return null }
+  }
+  return Math.max(0, Math.floor((now - stamp) / 1000))
+}
+
 const AGENT_RANK = { wait: 0, busy: 1, done: 2, idle: 3 }
 
 // The ONE ordering rule for agent rows. Extracted from encodeAgentRows so the
@@ -494,6 +522,8 @@ module.exports = {
   agentDetail,
   compareAgents,
   flattenDetail,
+  statusAge,
+  statusPath,
   stateSince,
   scoutSubagents,
   windowSums,
