@@ -472,7 +472,7 @@ function scoutSubagents() {
 // things most worth pinning and both were unreachable while this was eight
 // lines inside the tick.
 //
-// SORTED HERE, waiting first and then longest in state -- prefix + A's order.
+// SORTED HERE, waiting first and then most recently updated -- see compareAgents.
 // The consumer trims to fit by dropping from the tail, so this ordering is what
 // makes it impossible for a trim to drop an agent that needs you; the sidebar
 // deliberately does not re-sort.
@@ -525,10 +525,19 @@ const AGENT_RANK = { wait: 0, busy: 1, done: 2, idle: 3 }
 function compareAgents(a, b) {
   const r = (AGENT_RANK[a.state] ?? 9) - (AGENT_RANK[b.state] ?? 9)
   if (r) return r
-  // Longest in state first. A missing timestamp sorts LAST within its group,
-  // not first: "we do not know" is not "has waited longest". A provider agent
-  // out of agents.d carries no timestamp at all, which is exactly this case.
-  return (a.since || Infinity) - (b.since || Infinity)
+  // MOST RECENTLY UPDATED first, within the state group -- the thing that just
+  // happened is the thing you are most likely to be looking for. The state rank
+  // above still dominates, so a busy agent that moved a second ago stays below
+  // an agent that has been waiting on you for a week: red at the top is the
+  // whole point of the display, and recency must never outrank being blocked.
+  //
+  // A missing timestamp sorts LAST within its group, not first: "we do not
+  // know when" is not "just updated". A provider agent out of agents.d may
+  // carry no timestamp at all, which is exactly this case. That is why the
+  // fallback is 0 and not Infinity -- flipping the comparison without also
+  // flipping the fallback would float every unknown age to the TOP of its
+  // group, which is the one mistake this line can make silently.
+  return (b.since || 0) - (a.since || 0)
 }
 
 // Fields WITHIN a row, as AGENT_RS separates rows. A second separator exists

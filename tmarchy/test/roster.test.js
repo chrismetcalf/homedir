@@ -96,6 +96,25 @@ test('mergeRoster is pure: it reads no files and runs no tmux', () => {
     'mergeRoster must take data as arguments so the suite never touches the live tmux server')
 })
 
+test('the merged roster leads with the most recently updated agent in each state', () => {
+  // The direction a human asked for, asserted on the surface a human reads:
+  // the device and the sidebar both take this array verbatim. Pinned HERE as
+  // well as in scout.test.js because a comparator test passing while the
+  // caller ignores it is this repo's recorded failure mode -- the structural
+  // grep below proves the call, this proves the ANSWER.
+  const got = mergeRoster({
+    panes: [
+      pane({ pane: '%1', state: 'wait', since: 1000 }),
+      pane({ pane: '%2', state: 'wait', since: 9000 }),
+      pane({ pane: '%3', state: 'busy', since: 9500 }),
+    ],
+    windowNames: NAMES,
+  })
+  assert.deepStrictEqual(got.map((a) => a.pane), ['%2', '%1', '%3'],
+    'within the waits the newest leads, and %3 -- the newest timestamp of all -- '
+    + 'must still rank below both waits, because being blocked outranks being recent')
+})
+
 test('mergeRoster orders via the shared comparator, not a private copy', () => {
   const src = fs.readFileSync(require.resolve('../lib/roster'), 'utf8')
   assert.ok(/\.sort\(compareAgents\)/.test(src),

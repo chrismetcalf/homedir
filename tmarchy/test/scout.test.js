@@ -345,7 +345,7 @@ test('a status line quoted in the transcript is not a live one', () => {
 
 const A = (state, since, windowId) => ({ state, since, windowId, pane: '%9' })
 
-test('waiting agents lead, then longest in state first', () => {
+test('waiting agents lead, then most recently updated first', () => {
   const names = new Map([['@1', 'w-new'], ['@2', 'w-old'], ['@3', 'b-new'], ['@4', 'd']])
   const out = encodeAgentRows([
     A('done', 5000, '@4'),
@@ -353,8 +353,9 @@ test('waiting agents lead, then longest in state first', () => {
     A('wait', 9500, '@1'),
     A('wait', 1000, '@2'),
   ], names).split(AGENT_RS)
-  assert.deepStrictEqual(out.map(labelOf), ['w-old', 'w-new', 'b-new', 'd'],
-    'waits first, and within the waits the one waiting longest leads')
+  assert.deepStrictEqual(out.map(labelOf), ['w-new', 'w-old', 'b-new', 'd'],
+    'waits first, and within the waits the one that moved most recently leads -- '
+    + 'and b-new, the newest timestamp of all, still sits below both waits')
 })
 
 test('an unknown timestamp sorts last in its group, not first', () => {
@@ -364,7 +365,7 @@ test('an unknown timestamp sorts last in its group, not first', () => {
     A('wait', 8000, '@1'),
   ], names).split(AGENT_RS)
   assert.deepStrictEqual(out.map(labelOf), ['known', 'unknown'],
-    '"we do not know" must not outrank "has waited longest"')
+    '"we do not know when" must not outrank a measured instant')
 })
 
 test('fields are positional, so a label AND a detail may contain spaces', () => {
@@ -503,7 +504,7 @@ test('tmarchy-tick actually writes @agents-rows', () => {
 // goes through it.
 const { compareAgents, flattenDetail: flatten } = require('../lib/scout')
 
-test('compareAgents is the ONE ordering rule: wait first, longest in state first', () => {
+test('compareAgents is the ONE ordering rule: wait first, most recently updated first', () => {
   const rows = [
     { state: 'idle', since: 1000 },
     { state: 'wait', since: 5000 },
@@ -511,18 +512,20 @@ test('compareAgents is the ONE ordering rule: wait first, longest in state first
     { state: 'busy', since: 9000 },
   ]
   const got = rows.slice().sort(compareAgents).map((r) => `${r.state}@${r.since}`)
-  assert.deepStrictEqual(got, ['wait@2000', 'wait@5000', 'busy@9000', 'idle@1000'],
-    'compareAgents must rank by state then put the longest-waiting first')
+  assert.deepStrictEqual(got, ['wait@5000', 'wait@2000', 'busy@9000', 'idle@1000'],
+    'compareAgents must rank by state, then put the most recently updated first -- '
+    + 'busy@9000 is the newest of all and must still rank below every wait')
 })
 
-test('compareAgents sorts an unknown age LAST in its group, because we-do-not-know is not longest', () => {
+test('compareAgents sorts an unknown age LAST in its group, because we-do-not-know is not just-updated', () => {
   const rows = [
     { state: 'wait', since: null },
     { state: 'wait', since: 8000 },
   ]
   const got = rows.slice().sort(compareAgents).map((r) => r.since)
   assert.deepStrictEqual(got, [8000, null],
-    'a provider agent with no timestamp must not outrank a pane agent that has waited')
+    'a provider agent with no timestamp must sort last: the newest-first comparison '
+    + 'needs a 0 fallback, and an Infinity left over from the old direction floats it to the top')
 })
 
 test('encodeAgentRows orders via the SHARED comparator, not a private copy', () => {
