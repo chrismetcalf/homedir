@@ -418,7 +418,7 @@ agent_rows() {
     [ "$max" -gt 0 ] || return 0
 
     local rest="$val" row rem state ts label glyph age avail n=0
-    local apane detail dline dmax dtext athread
+    local apane detail dline dmax dtext
     while [ -n "$rest" ] && [ "$n" -lt "$max" ] && [ "$n" -lt "$AGENT_HARD_CAP" ]; do
         row="${rest%%"$AGENT_RS"*}"
         if [ "$row" = "$rest" ]; then rest=""; else rest="${rest#*"$AGENT_RS"}"; fi
@@ -432,22 +432,13 @@ agent_rows() {
         # after an upgrade this reads one value written by the previous tick. It
         # yields no pane id, so such a row renders but is not clickable, which
         # is strictly what the old format could support anyway.
-        apane=""; detail=""; athread=""
+        apane=""; detail=""
         if [ "${row#*"$AGENT_FS"}" != "$row" ]; then
             state="${row%%"$AGENT_FS"*}"; rem="${row#*"$AGENT_FS"}"
             ts="${rem%%"$AGENT_FS"*}";    rem="${rem#*"$AGENT_FS"}"
             apane="${rem%%"$AGENT_FS"*}"; rem="${rem#*"$AGENT_FS"}"
             if [ "${rem#*"$AGENT_FS"}" != "$rem" ]; then
-                label="${rem%%"$AGENT_FS"*}"; rem="${rem#*"$AGENT_FS"}"
-                # detail FS thread. A FIVE-field row is a value written by the
-                # previous tick -- @agents-rows outlives the process that set
-                # it -- so the sixth field is read only when it is there, and
-                # its absence costs the thread link rather than the whole row.
-                if [ "${rem#*"$AGENT_FS"}" != "$rem" ]; then
-                    detail="${rem%%"$AGENT_FS"*}"; athread="${rem#*"$AGENT_FS"}"
-                else
-                    detail="$rem"
-                fi
+                label="${rem%%"$AGENT_FS"*}"; detail="${rem#*"$AGENT_FS"}"
             else
                 label="$rem"
             fi
@@ -509,12 +500,7 @@ agent_rows() {
             [ "${#dtext}" -gt "$dmax" ] && dtext="${dtext:0:$((dmax - 1))}…"
             dline="   ${dtext}"
         fi
-        # state TAB pane TAB text TAB detail TAB thread. APPENDED, so fields
-        # 1-4 keep the positions the selftest reads them by. The suite used to
-        # read the detail as "the last field" (`${row##*TAB}`), which is the
-        # same fragile rule the WIRE format abandoned when it grew a detail;
-        # those reads are positional now, and that is what caught this.
-        _AROWS+=("${state}${TAB}${apane}${TAB} ${glyph} ${label}${spaces} ${age}${TAB}${dline}${TAB}${athread}")
+        _AROWS+=("${state}${TAB}${apane}${TAB} ${glyph} ${label}${spaces} ${age}${TAB}${dline}")
         n=$((n + 1))
     done
 }
@@ -533,7 +519,7 @@ agent_rows() {
 # impossible for this section to hide someone who is waiting on you.
 agent_section() {
     local abudget="${1:-0}"
-    local nag slack i=0 agentrow astate atext adline apane col _ar athread amap
+    local nag slack i=0 agentrow astate atext adline apane col _ar
     _SEC_LINES=(); _SEC_MAP=()
     [ "$abudget" -gt 0 ] || return 0
     [ "${#_AROWS[@]}" -gt 0 ] || return 0
@@ -549,31 +535,13 @@ agent_section() {
         astate="${agentrow%%"$TAB"*}"; _ar="${agentrow#*"$TAB"}"
         apane="${_ar%%"$TAB"*}";       _ar="${_ar#*"$TAB"}"
         atext="${_ar%%"$TAB"*}"
-        adline=""; athread=""
-        if [ "${_ar#*"$TAB"}" != "$_ar" ]; then
-            _ar="${_ar#*"$TAB"}"
-            adline="${_ar%%"$TAB"*}"
-            athread="${_ar#*"$TAB"}"
-            [ "$athread" = "$adline" ] && athread=""
-        fi
+        adline="${_ar#*"$TAB"}"
+        [ "$adline" = "$atext" ] && adline=""
         color_for "$astate"; col="$_ret"
-        # WHAT THIS ROW MEANS. A pane wins when there is one: selecting a live
-        # pane is instant and local, where a thread link is a round trip
-        # through a phone. A provider agent -- an otto goal -- has no pane at
-        # all, which is why a click on its row did nothing until now.
-        if [ -n "$apane" ]; then
-            amap="agent ${apane}"
-        elif [ -n "$athread" ]; then
-            amap="thread ${athread}"
-        else
-            amap="-"
-        fi
-        _SEC_LINES+=("${col}${atext}${RESET}"); _SEC_MAP+=("$amap")
+        _SEC_LINES+=("${col}${atext}${RESET}"); _SEC_MAP+=("agent ${apane}")
         if [ -n "$adline" ] && [ "$slack" -gt 0 ]; then
             _SEC_LINES+=("${C_IDLE}${adline}${RESET}")
-            # The detail line means the same thing as the row above it, so
-            # clicking either lands in the same place.
-            _SEC_MAP+=("$amap")
+            _SEC_MAP+=("agent ${apane}")
             slack=$((slack - 1))
         fi
         i=$((i + 1))

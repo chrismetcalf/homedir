@@ -594,20 +594,12 @@ function encodeAgentRows(rows, windowNames) {
       /* eslint-disable-next-line no-control-regex */
       const label = String(raw).replace(/[\x00-\x1f\x7f]/g, '').trim() || String(r.pane || '?')
       const ts = r.since ? Math.floor(r.since / 1000) : 0
-      // state FS ts FS pane FS label FS detail FS thread. The pane id is what
-      // makes a row clickable -- the sidebar used to map a click back to a
-      // window by ROW ARITHMETIC, which broke the moment this section was
-      // added below the window list. Fields are fixed-position now, so neither
-      // the label nor the detail has to be last and both may contain spaces.
-      //
-      // `thread` is what makes a PROVIDER row clickable: it has no pane, so
-      // the pane field is empty and a click had nothing to act on. APPENDED
-      // rather than inserted, because @agents-rows is a tmux option that
-      // outlives the tick that wrote it -- after an upgrade the sidebar parses
-      // one value written by the previous version, and a row with five fields
-      // must still render.
-      return [r.state, ts, r.pane || '', label, flattenDetail(r.detail),
-        r.thread || ''].join(AGENT_FS)
+      // state FS ts FS pane FS label FS detail. The pane id is what makes a
+      // row clickable -- the sidebar used to map a click back to a window by
+      // ROW ARITHMETIC, which broke the moment this section was added below
+      // the window list. Fields are fixed-position now, so neither the label
+      // nor the detail has to be last and both may contain spaces.
+      return [r.state, ts, r.pane || '', label, flattenDetail(r.detail)].join(AGENT_FS)
     })
     .join(AGENT_RS)
 }

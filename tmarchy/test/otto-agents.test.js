@@ -20,7 +20,7 @@ const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'otto-agents-test-'))
 process.on('exit', () => fs.rmSync(ROOT, { recursive: true, force: true }))
 
 // `lanes` is the fleetStatus() answer; `registry` is slug -> record.
-function publish({ lanes, registry = {}, outside = {}, env = {} }) {
+function publish({ lanes, registry = {}, outside = {} }) {
   const dir = fs.mkdtempSync(path.join(ROOT, 'case-'))
   const lib = path.join(dir, 'otto', 'scripts', 'lib')
   const reg = path.join(dir, 'otto', 'data', 'goal-registry')
@@ -49,8 +49,7 @@ function publish({ lanes, registry = {}, outside = {}, env = {} }) {
 
   const out = path.join(dir, 'agents.d')
   execFileSync(BIN, [], {
-    env: Object.assign({}, process.env,
-      { OTTO_ROOT: path.join(dir, 'otto'), TMARCHY_AGENTS_DIR: out }, env),
+    env: Object.assign({}, process.env, { OTTO_ROOT: path.join(dir, 'otto'), TMARCHY_AGENTS_DIR: out }),
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   return JSON.parse(fs.readFileSync(path.join(out, 'otto.json'), 'utf8'))
@@ -71,49 +70,6 @@ test('a waiting goal with no container still reports an age', () => {
   assert.strictEqual(row.state, 'wait')
   assert.strictEqual(row.since, Date.parse(updated),
     'the goal registry is the only timestamp an absent lane has; without it the row shows no age')
-})
-
-test('a waiting goal publishes the Slack thread a human answers it in', () => {
-  const got = publish({
-    lanes: [WAITING('gift-scout')],
-    registry: {
-      'gift-scout': {
-        slug: 'gift-scout', status: 'waiting-feedback', updated: '2026-11-28T11:45:05.718Z',
-        channel: 'C0BJZQ31R34', thread_ts: '1795865945.966909',
-      },
-    },
-  })
-  assert.strictEqual(got.agents.find((a) => a.key === 'goal:gift-scout').thread,
-    'https://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909',
-    'the DOT must come out of the message id: Slack permalinks spell it p<ts without the dot>')
-})
-
-test('the slack domain is overridable, because the registry does not hold it', () => {
-  const got = publish({
-    lanes: [WAITING('gift-scout')],
-    registry: { 'gift-scout': { channel: 'C0BJZQ31R34', thread_ts: '1795865945.966909' } },
-    env: { OTTO_SLACK_DOMAIN: 'binti.slack.com' },
-  })
-  assert.strictEqual(got.agents.find((a) => a.key === 'goal:gift-scout').thread,
-    'https://binti.slack.com/archives/C0BJZQ31R34/p1795865945966909',
-    'a second workspace must be reachable without editing the script')
-})
-
-test('a half-written record publishes no thread rather than a broken link', () => {
-  // Each half separately, because a check on only one of them would pass this
-  // with the other deleted -- and a malformed permalink is worse than none: it
-  // is a notification that opens nothing.
-  for (const rec of [
-    { channel: 'C0BJZQ31R34' },                                  // no thread_ts
-    { thread_ts: '1795865945.966909' },                          // no channel
-    { channel: 'c0bjzq31r34', thread_ts: '1795865945.966909' },  // channel not upper-case
-    { channel: 'C0BJZQ31R34', thread_ts: '1795865945' },         // no dotted fraction
-    { channel: 'C0BJZQ31R34', thread_ts: '../../etc/passwd' },   // not a timestamp at all
-  ]) {
-    const got = publish({ lanes: [WAITING('gift-scout')], registry: { 'gift-scout': rec } })
-    assert.strictEqual(got.agents.find((a) => a.key === 'goal:gift-scout').thread, null,
-      `a record missing or malforming either half must publish no thread: ${JSON.stringify(rec)}`)
-  }
 })
 
 test('a supervisor timestamp still wins over the registry', () => {
@@ -165,25 +121,4 @@ test('the goal branch is the only one that consults the registry', () => {
     'the call site must be the goal push, below laneSince and never replacing it')
   assert.ok(!src.slice(split).includes('goalRegistrySince'),
     'a realtime lane has a real supervisor and no registry record')
-
-  // The thread is the same shape of mistake with a worse symptom: a realtime
-  // lane has no thread, so a fallback wired into its push would hand the
-  // sidebar a link built from whichever goal happened to share its name --
-  // a click that opens the WRONG conversation. Proved structurally because
-  // the realtime lanes cannot be reached behaviourally in this harness: its
-  // supervisorStatusAt always answers { ok: false }, so they are dropped.
-  const tHits = src.match(/goalThread\(/g) || []
-  assert.strictEqual(tHits.length, 2,
-    'exactly one definition and one call site for goalThread too')
-  assert.ok(src.slice(0, split).includes('thread: goalThread(lane.slug)'),
-    'the thread must be published from the goal branch')
-  assert.ok(!src.slice(split).includes('goalThread'),
-    'a realtime lane has no thread of its own and must publish none')
-
-  // And one reader for the file, so the slug gate below it cannot be
-  // duplicated and then drift out of step with its copy.
-  assert.strictEqual((src.match(/function goalRecord\(/g) || []).length, 1,
-    'goalRecord is the single reader of a registry file')
-  assert.strictEqual((src.match(/data', 'goal-registry'/g) || []).length, 1,
-    'and the only place that builds a path into the registry directory')
 })

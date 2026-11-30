@@ -73,19 +73,6 @@ const TYPE_RE = /^[A-Za-z0-9_-]{1,24}$/
 // A tmux pane id and nothing else. This value is passed to `tmux -t`.
 const PANE_RE = /^%\d+$/
 
-// A Slack thread permalink, validated against the EXACT shape and nothing
-// looser. This is the one field in a provider record that reaches a command
-// line -- bin/tmux-sidebar-click hands it to `notify --url` -- so the gate
-// belongs here, at the boundary where a producer's file becomes repo data,
-// rather than at the far end where the shape is no longer obvious.
-//
-// `https://` alone is not a shape: `https://x/;id` satisfies it. Anchored at
-// both ends, no dots in the channel, digits only in the message id, and NO
-// backslash or space can appear by construction -- the ShellFish integration
-// passes each argument through `echo -ne`, which would otherwise interpret a
-// `\x41` in it.
-const THREAD_RE = /^https:\/\/[a-z0-9][a-z0-9-]{0,39}\.slack\.com\/archives\/[A-Z0-9]{6,32}\/p\d{10,24}$/
-
 // An icon is SINGLE-COLUMN or it is refused. The saver draws into a fixed
 // character grid, so a double-width glyph -- CJK, and most emoji -- overflows
 // every row it lands on and shoves the panel sideways. That is the same
@@ -179,16 +166,10 @@ function normaliseAgent(raw, producer) {
   const since = Number.isFinite(raw.since) && raw.since > 0
     && raw.since <= Date.now() + FUTURE_SKEW_MS ? raw.since : null
 
-  // OPTIONAL Slack permalink for the thread this agent lives in. Present for
-  // an otto goal (bin/otto-agents-publish resolves it from the goal registry),
-  // absent for a realtime lane, which has no thread of its own.
-  const thread = typeof raw.thread === 'string' && THREAD_RE.test(raw.thread)
-    ? raw.thread : null
-
   return {
     // Prefixed here rather than trusted from the file -- see rule 3.
     key: `${producer}:${raw.key}`,
-    label, state: raw.state, subagents, pane, agentType, producer, since, thread,
+    label, state: raw.state, subagents, pane, agentType, producer, since,
     icon: normaliseIcon(raw.icon),
   }
 }
@@ -244,6 +225,6 @@ function readProviders({ home, now = Date.now(), dir } = {}) {
 
 module.exports = {
   readProviders, parseProvider, normaliseAgent, sanitiseLabel, producerFor, providerDir,
-  normaliseIcon, iconFor, TYPE_ICONS, ICON_RANGES, THREAD_RE,
+  normaliseIcon, iconFor, TYPE_ICONS, ICON_RANGES,
   STATES, MAX_TTL_MS, FUTURE_SKEW_MS, MAX_FILES, MAX_RECORDS, LABEL_MAX, DIR,
 }

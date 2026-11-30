@@ -115,23 +115,6 @@ test('the merged roster leads with the most recently updated agent in each state
     + 'must still rank below both waits, because being blocked outranks being recent')
 })
 
-test('a provider thread reaches the row, and a pane agent carries none', () => {
-  // The pane agent is the control. Without it this would pass with `thread`
-  // hard-coded onto every row, which would make every sidebar row try to open
-  // a Slack thread instead of selecting the pane the human clicked.
-  const link = 'https://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909'
-  const got = mergeRoster({
-    panes: [pane({ pane: '%1', state: 'busy' })],
-    providers: [prov({ state: 'wait', thread: link })],
-    windowNames: NAMES,
-  })
-  const byLabel = new Map(got.map((a) => [a.label, a]))
-  assert.strictEqual(byLabel.get('goal-x').thread, link,
-    'the provider row must carry its thread, or the sidebar has nothing to click')
-  assert.strictEqual(byLabel.get('homedir').thread, null,
-    'a pane agent is reached by selecting its pane and must carry no thread')
-})
-
 test('mergeRoster orders via the shared comparator, not a private copy', () => {
   const src = fs.readFileSync(require.resolve('../lib/roster'), 'utf8')
   assert.ok(/\.sort\(compareAgents\)/.test(src),

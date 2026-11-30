@@ -50,8 +50,6 @@ function mergeRoster({ panes = [], providers = [], windowNames = new Map(), now 
       detail: flattenDetail(r.detail),
       pane: r.pane || null,
       producer: null,
-      // A pane agent is reached by selecting its pane, so it needs no link.
-      thread: null,
       subagents: 0,
     })
   }
@@ -73,10 +71,6 @@ function mergeRoster({ panes = [], providers = [], windowNames = new Map(), now 
       detail: '',
       pane: a.pane || null,
       producer: a.producer || null,
-      // Where a human talks to this agent. A provider agent has no pane to
-      // select, so without this a click on its row has nothing to act on --
-      // which is exactly what it did until now.
-      thread: a.thread || null,
       subagents: a.subagents || 0,
     })
   }
