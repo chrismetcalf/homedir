@@ -1729,6 +1729,16 @@ SO_GUARD="$(awk '
 ' "$DIR/tmux-slack-open" | paste -sd, -)"
 assert_eq "the source of the integration is wrapped in set +u / set -u" "guarded,restored" "$SO_GUARD"
 
+# EVERY text argument to `notify` becomes its own line in the notification, so
+# the argument list is the thing worth pinning rather than any one flag. It
+# carried a second line reading "open the thread", which said nothing the title
+# did not and stacked filler above the link the app draws for --url. Asserted as
+# the WHOLE list: a check for `--url` alone would pass with a body line added
+# back, which is precisely the regression this guards.
+SO_NOTIFY="$(sed -n 's/^[[:space:]]*notify //p' "$DIR/tmux-slack-open" | sed 's/ \\$//')"
+assert_eq "the notification passes the url and ONE text line, the agent's name" \
+    '--url "$URL" "$LABEL"' "$SO_NOTIFY"
+
 # A curl failure can echo the push URL, which carries the device key, so the
 # integration's output goes to a file this script creates 0600 -- the umask
 # here is 002, so without the explicit mode it would land 0664.

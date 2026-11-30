@@ -144,7 +144,19 @@ if [ -n "$RC" ]; then
 	set -u
 
 	if command -v notify >/dev/null 2>&1; then
-		notify --url "$URL" "$LABEL" "open the thread" \
+		# ONE text argument, the agent's name, and nothing else.
+		#
+		# `notify`'s usage is `[--url ...] [title] <body> ...` and EVERY text
+		# argument after the flags becomes its own line in the notification.
+		# This used to pass a second one reading "open the thread", which
+		# bought nothing -- the whole notification is already the tap target --
+		# and stacked a line of filler above the link the app renders for
+		# `--url`. Three lines to say one agent's name.
+		#
+		# Adding a line here is therefore not free, and an EMPTY string is not
+		# a way to drop one: it base64s to an empty arg and renders as a blank
+		# line rather than as no line.
+		notify --url "$URL" "$LABEL" \
 			>/dev/null 2>>"$ERRLOG" && pushed=1
 	fi
 fi
