@@ -21,6 +21,11 @@
 # multi-line agent rows, `y` is not arithmetic any more.
 set -u
 
+# Siblings by path, never through $PATH -- the repo's standing rule, and it
+# matters here because the binding itself resolves THIS script through $PATH,
+# so a host where gitfix has not run has no business finding half of the pair.
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 y="${1:-}"
 sess="${2:-}"
 pane="${3:-${TMUX_PANE:-}}"
@@ -62,6 +67,38 @@ agent:%[0-9]*)
     # before the pane means anything on screen.
     tmux select-window -t "$arg" 2>/dev/null
     tmux select-pane -t "$arg" 2>/dev/null
+    ;;
+thread:https://*)
+    # An otto goal agent. It owns no pane -- selecting one is meaningless --
+    # and the thread is where a human actually answers it, so the click goes to
+    # the device instead of to the tmux server.
+    #
+    # VALIDATED HERE TOO, not only in tmux-slack-open. This value travelled
+    # through a producer's JSON, a tmux option and a file read that can catch a
+    # torn line, and it ends up as an argument to a command: the far end
+    # checking is not a reason for this end to pass it on unexamined. The
+    # character class is a whitelist, so a space, a quote, a backtick, a
+    # semicolon or a `$` ends the click rather than reaching anything.
+    case "$arg" in
+        *[!-A-Za-z0-9:/._]*) exit 0 ;;
+    esac
+    # And the SHAPE, because the character class alone is not one: every byte
+    # of `https://evil.com/archives/C0BJZQ31R34/p1795865945966909` is in the
+    # whitelist above, and that is a link to somebody else's workspace. The
+    # host is the half that matters and the half a charset check cannot see.
+    printf '%s' "$arg" | grep -qE \
+      '^https://[a-z0-9][a-z0-9-]{0,39}\.slack\.com/archives/[A-Z0-9]{6,32}/p[0-9]{10,24}$' \
+      || exit 0
+    # `run-shell -b` already backgrounds this script, so a curl that takes a
+    # second cannot stall the tmux server -- which is why this is a plain call
+    # and not another level of &.
+    #
+    # The binary is resolved AT CALL TIME through an override, which is what
+    # lets the suite assert this branch without reaching a phone: the real
+    # helper pushes, and a test that buzzed a device is a test nobody runs
+    # twice. Captured at source time it would be the tmux-gen mistake, whose
+    # suite billed real model queries for weeks.
+    "${TMUX_SIDEBAR_SLACK_BIN:-$DIR/tmux-slack-open}" "$arg" >/dev/null 2>&1 || :
     ;;
 esac
 

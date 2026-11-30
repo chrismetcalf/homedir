@@ -376,7 +376,9 @@ test('fields are positional, so a label AND a detail may contain spaces', () => 
     [{ state: 'busy', since: 7000, windowId: '@1', pane: '%9', detail: 'Edit: a b c' }],
     new Map([['@1', 'my long name']]))
   assert.deepStrictEqual(out.split(AGENT_FS),
-    ['busy', '7', '%9', 'my long name', 'Edit: a b c'])
+    ['busy', '7', '%9', 'my long name', 'Edit: a b c', ''],
+    'a pane agent has no thread, and the field must be EMPTY rather than absent '
+    + 'so the sixth position means the same thing on every row')
 })
 
 test('the pane id travels, because it is what makes a row clickable', () => {
@@ -403,7 +405,35 @@ test('a detail cannot forge a field or a row boundary', () => {
        detail: `a${AGENT_FS}b${AGENT_RS}c\x1bd` }],
     new Map([['@1', 'w']]))
   assert.strictEqual(out.split(AGENT_RS).length, 1, 'one row, not two')
-  assert.strictEqual(out.split(AGENT_FS).length, 5, 'five fields, not seven')
+  assert.strictEqual(out.split(AGENT_FS).length, 6, 'six fields, not eight')
+})
+
+test('a provider thread travels in the sixth field, which is what makes that row clickable', () => {
+  // The pane field is EMPTY for an otto goal -- it owns no pane -- so until
+  // this field existed bin/tmux-sidebar-click had nothing to act on and a
+  // click on such a row was a documented no-op.
+  const link = 'https://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909'
+  const out = encodeAgentRows(
+    [{ state: 'wait', since: 1000, pane: '', label: 'gift-scout', detail: '', thread: link }],
+    new Map())
+  const f = out.split(AGENT_FS)
+  assert.strictEqual(f[2], '', 'a goal agent has no pane id')
+  assert.strictEqual(f[5], link, 'and its thread is what the sidebar maps the click to')
+})
+
+test('the thread is APPENDED, so a row written by the previous tick still parses', () => {
+  // @agents-rows is a tmux option that outlives the process that wrote it.
+  // Asserted as the POSITION of the fields that existed before, because
+  // inserting the thread anywhere earlier would shift the label and the
+  // detail under a sidebar that has not been restarted -- a row would render
+  // its own timestamp as its name.
+  const out = encodeAgentRows(
+    [{ state: 'busy', since: 2000, pane: '%4', label: 'homedir', detail: 'Edit: x' }],
+    new Map())
+  const f = out.split(AGENT_FS)
+  assert.deepStrictEqual([f[0], f[1], f[2], f[3], f[4]],
+    ['busy', '2', '%4', 'homedir', 'Edit: x'],
+    'the first five fields must keep the meanings the previous format gave them')
 })
 
 test('agentDetail answers per state, and says nothing rather than "stop"', () => {

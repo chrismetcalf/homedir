@@ -131,6 +131,40 @@ test('pane is accepted only as a tmux pane id', () => {
 //
 // Sabotage: in sanitiseLabel drop the `[\x00-\x1f\x7f]` replace -- the escape
 // survives into the label and this fails.
+// Sabotage: drop the `THREAD_RE.test(raw.thread)` term in normaliseAgent --
+// `a thread is taken only as a slack permalink` then names every payload it
+// let through. This is the field that reaches a command line, so the gate is
+// here, where a producer's file becomes repo data.
+test('a thread is taken only as a slack permalink', () => {
+  const ok = 'https://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909'
+  const got = agents.normaliseAgent({ key: 'a', label: 'a', state: 'wait', thread: ok }, 'p')
+  assert.strictEqual(got.thread, ok, 'a real permalink must survive the gate')
+
+  for (const bad of [
+    'https://x/;id',                                                  // not slack at all
+    'https://evil.com/archives/C0BJZQ31R34/p1795865945966909',        // wrong host
+    'http://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909', // not https
+    'https://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909 x', // trailing junk
+    'https://metcalf.slack.com/archives/C0B/p1',                      // too short to be real
+    'https://metcalf.slack.com/archives/C0BJZQ31R34/p179586594596690a', // not all digits
+    'https://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909\n`id`', // newline + payload
+    42, null, {},
+  ]) {
+    const g = agents.normaliseAgent({ key: 'a', label: 'a', state: 'wait', thread: bad }, 'p')
+    assert.strictEqual(g.thread, null,
+      `a thread that is not a permalink must become null, not pass through: ${JSON.stringify(bad)}`)
+  }
+})
+
+// A realtime lane has no thread of its own, and "absent" must read as null
+// rather than as undefined: the sidebar's wire format writes `r.thread || ''`,
+// and a row carrying the string "undefined" would be validated, rejected, and
+// silently unclickable for a reason nobody could see.
+test('a record with no thread reports null, not undefined', () => {
+  const got = agents.normaliseAgent({ key: 'a', label: 'a', state: 'idle' }, 'p')
+  assert.strictEqual(got.thread, null, 'an absent thread must be null')
+})
+
 test('control bytes are stripped from a label, not carried', () => {
   const got = agents.sanitiseLabel('a\u001b[31mred \u0007 goal')
   assert.ok(!/[\u0000-\u001f\u007f]/.test(got),

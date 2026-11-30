@@ -36,6 +36,20 @@ fail() { printf 'x' >> "$COUNTDIR/fail"; printf '  FAIL %s\n       expected: %s\
 # exit status is taken from the file, not the variable.
 count_of() { [ -f "$COUNTDIR/$1" ] && wc -c < "$COUNTDIR/$1" | tr -d ' ' || printf '0'; }
 assert_eq() { [ "$2" = "$3" ] && pass "$1" || fail "$1" "$2" "$3"; }
+# Literal substring, spelled as tmux-agents-selftest spells it, so the two
+# suites cannot drift on what "contains" means.
+assert_contains() { case "$3" in *"$2"*) pass "$1" ;; *) fail "$1" "to contain: $2" "$3" ;; esac; }
+
+# A MISTYPED HELPER IS A FAILURE, NOT SILENCE. Three assertions in this file
+# were written as `assert_match`, which this suite has never defined: bash
+# printed `command not found`, the assertion never ran, and the suite still
+# reported 0 failed -- a test that cannot fail, arrived at by typo rather than
+# by design. This hook is what makes the next one impossible to miss.
+command_not_found_handle() {
+    printf '  FAIL a test called a helper that does not exist: %s\n' "$1"
+    FAILED=1
+    return 127
+}
 
 # The layout functions measure with ${#s} and slice with ${s: -n}, which count
 # CHARACTERS under a UTF-8 LC_CTYPE and BYTES under C/POSIX. The glyphs and the
@@ -1223,6 +1237,7 @@ assert_eq "a one-row pane still lists a window" "1" "$_BUDGET_W"
 assert_eq "a one-row pane drops AGENTS"         "0" "$_BUDGET_A"
 
 echo "agents: through draw, on the 1 Hz path"
+FS_A2=$'\036'
 SHIM2=$(mktemp -d)
 cat > "$SHIM2/tmux" <<'SHIM2EOF'
 #!/bin/sh
@@ -1237,7 +1252,13 @@ chmod +x "$SHIM2/tmux"
 (
     PATH="$SHIM2:$PATH"
     export SBTEST_MARKER="#1a1b26"
-    export SBTEST_ROWS="wait 10 needy${RS_A}busy 20 workin"
+    # The REAL wire format, with real pane ids. This was the legacy
+    # space-separated form, which carries no pane at all -- so the assertion
+    # below named "the agent rows map to panes" was satisfied by the entry
+    # `agent ` with nothing after it, and could not fail. The legacy form has
+    # its own assertions further down; this fixture is here to prove a pane
+    # reaches the map, so it has to contain one.
+    export SBTEST_ROWS="wait${FS_A2}10${FS_A2}%17${FS_A2}needy${FS_A2}${RS_A}busy${FS_A2}20${FS_A2}%4${FS_A2}workin${FS_A2}"
     theme_colours() { C_WAIT="W"; C_BUSY="B"; C_DONE="D"; C_IDLE="I"; C_NAME=""; C_HEAD="H"; C_SUB=""; }
     theme_load() { :; }
     theme_invalidate() { :; }
@@ -1259,9 +1280,12 @@ chmod +x "$SHIM2/tmux"
     # satisfy any count-based check while making the whole sidebar inert.
     assert_eq "the window row maps to its window id" "win @0" \
         "$(sed -n '3p' "$TMUX_SIDEBAR_ROWMAP")"
+    # Asserted as the exact entry, PANE ID INCLUDED. `*"agent "*` passed on a
+    # fixture that carried no pane, which is what let a map full of inert
+    # entries look correct.
     case "$(/usr/bin/cat "$TMUX_SIDEBAR_ROWMAP")" in
-        *"agent "*) pass "and the agent rows map to panes" ;;
-        *) fail "and the agent rows map to panes" "an agent entry" \
+        *"agent %17"*) pass "and the agent rows map to panes" ;;
+        *) fail "and the agent rows map to panes" "agent %17" \
                 "$(tr '\n' ';' < "$TMUX_SIDEBAR_ROWMAP")" ;;
     esac
     case "$OUT" in *needy*) pass "draw renders an agent row" ;;
@@ -1410,6 +1434,17 @@ rm -rf "$SHIM3"
 # build the value with the REAL encoder rather than a hand-typed string: a
 # hand-typed fixture is how a producer and a consumer drift apart while both
 # their tests pass.
+# Field n (1-based) of an _AROWS row. The rows carry FIVE TAB-separated fields
+# now -- state, pane, text, detail, thread -- so reading the detail as "the
+# last one" (${row##*TAB}) silently reads the thread instead, and PASSES, since
+# both are empty on most rows. That is the same fragile rule the wire format
+# gave up when it grew a detail; these reads are positional for the same reason.
+arow() {
+    local r="$1" n="${2:-1}"
+    while [ "$n" -gt 1 ]; do r="${r#*"$TAB"}"; n=$((n - 1)); done
+    printf '%s' "${r%%"$TAB"*}"
+}
+
 AENC='
 const {encodeAgentRows} = require(process.argv[1])
 const rows = JSON.parse(process.argv[2])
@@ -1432,7 +1467,7 @@ if command -v node >/dev/null 2>&1; then
     # The detail's newline must become a SPACE. Deleting control bytes welds
     # `/x` and `and` into `/xand`, which reads as a different command -- the
     # reason flattenDetail replaces rather than strips.
-    D1="${_AROWS[0]}"; D1="${D1##*"$TAB"}"
+    D1="$(arow "${_AROWS[0]}" 4)"
     case "$D1" in
         *"/x and more"*) pass "a newline in a detail becomes a space, not a weld" ;;
         *) fail "a newline in a detail becomes a space, not a weld" "*/x and more*" "$D1" ;;
@@ -1440,8 +1475,48 @@ if command -v node >/dev/null 2>&1; then
 
     # An idle agent offers no detail: scout writes stateReason "stop" for a
     # finished one, and a second line reading "stop" costs a row to say nothing.
-    D3="${_AROWS[2]}"; D3="${D3##*"$TAB"}"
+    D3="$(arow "${_AROWS[2]}" 4)"
     assert_eq "an idle row offers no detail line" "" "$D3"
+
+    # --- a provider agent's thread --------------------------------------------
+    # An otto goal owns no pane, so its pane field is empty and a click on its
+    # row was a documented no-op. The sixth wire field is what gives that row
+    # something to act on. Built with the REAL encoder, like every row above.
+    LINK='https://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909'
+    PV=$(aenc "[{\"pane\":\"\",\"state\":\"wait\",\"label\":\"gift-scout\",\"since\":1000,
+                 \"detail\":\"\",\"thread\":\"$LINK\"},
+                {\"pane\":\"%4\",\"state\":\"busy\",\"label\":\"homedir\",\"since\":2000,
+                 \"detail\":\"\",\"thread\":\"$LINK\"}]")
+    agent_rows "$PV" 9999 28 10
+    agent_section 4
+    # Asserted as the exact entry, not as "contains thread": a map entry naming
+    # the wrong kind or a truncated url would satisfy a presence check while
+    # sending the click nowhere.
+    assert_eq "a goal row maps to its slack thread, not to an empty pane" \
+        "thread $LINK" "${_SEC_MAP[2]}"
+    # THE CONTROL. Both fixture rows carry the same thread; only the second has
+    # a pane. Without this, hard-coding every row to the thread would pass the
+    # assertion above and send every sidebar click to a phone.
+    assert_eq "a pane agent still selects its pane, even carrying a thread" \
+        "agent %4" "${_SEC_MAP[3]}"
+
+    # A five-field row is one written by the PREVIOUS tick -- @agents-rows
+    # outlives the process that set it. It must still render, simply without a
+    # link, rather than parse its detail as a thread.
+    FS_L=$'\036'
+    LEGACY="wait${FS_L}1000${FS_L}${FS_L}gift-scout${FS_L}some detail"
+    agent_rows "$LEGACY" 9999 28 10
+    agent_section 3
+    assert_eq "a row from the previous format maps to nothing, rather than to its detail" \
+        "-" "${_SEC_MAP[2]}"
+    # blank + AGENTS header + the row + its detail. The point is that it still
+    # RENDERS: a five-field row must lose its link, never its line.
+    assert_eq "and still renders, with its detail" 4 "${#_SEC_LINES[@]}"
+
+    # Restore the fixture the spend-rule assertions below were built on. Every
+    # one of them reads _AROWS, so leaving the legacy row in it made seven of
+    # them fail on a value this section had swapped out from under them.
+    agent_rows "$AV" 9999 28 10
 
     # --- the spend rule -------------------------------------------------------
     # Room for everything: 3 agents + 2 details + 2 header rows.
@@ -1478,7 +1553,7 @@ if command -v node >/dev/null 2>&1; then
     FS_A=$'\036'
     LONG="busy${FS_A}1000${FS_A}%5${FS_A}win${FS_A}Bash: a detail far longer than any 24 column pane"
     agent_rows "$LONG" 9999 24 10
-    DL="${_AROWS[0]##*"$TAB"}"
+    DL="$(arow "${_AROWS[0]}" 4)"
     if [ "$UTF8_CTYPE" = "1" ]; then
         assert_eq "a long detail line is truncated to the pane width" 24 "${#DL}"
         case "$DL" in *…) pass "and says so with an ellipsis" ;;
@@ -1549,10 +1624,118 @@ assert_eq "a truncated window id is not passed to tmux" "" "$(click 1)"
 assert_eq "a truncated pane id is not passed to tmux" "" "$(click 2)"
 assert_eq "a non-id argument is not passed to tmux" "" "$(click 3)"
 
+# A thread row. The helper is resolved through an override so this never
+# reaches a phone: the stub records its argv instead of pushing.
+cat > "$CLICKD/bin/slackstub" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$TMUX_SLACK_LOG"
+STUB
+chmod 755 "$CLICKD/bin/slackstub"
+export TMUX_SLACK_LOG="$CLICKD/slackcalls"
+export TMUX_SIDEBAR_SLACK_BIN="$CLICKD/bin/slackstub"
+sclick() {
+    : > "$TMUX_SLACK_LOG"; : > "$TMUX_CALL_LOG"
+    PATH="$CLICKD/bin:$PATH" "$DIR/tmux-sidebar-click" "$1" main '%2'
+    printf '%s' "$?" > "$CLICKD/rc"
+    tr '\n' ';' < "$TMUX_SLACK_LOG"
+}
+GOOD='https://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909'
+printf '%s\n' "thread $GOOD" 'thread https://evil.com/archives/C0BJZQ31R34/p1795865945966909' \
+    'thread https://metcalf.slack.com/archives/C0BJZQ31R34/p1 ; id' \
+    'thread https://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909`id`' \
+    > "$TMUX_SIDEBAR_ROWMAP"
+
+assert_eq "a thread row hands the permalink to the opener" "$GOOD;" "$(sclick 0)"
+# The handler validates even though the opener validates too: this value came
+# through a producer's JSON, a tmux option and a read that can catch a torn
+# line, and it ends up as a command argument.
+assert_eq "a thread row issues no tmux command" "" "$(tr '\n' ';' < "$TMUX_CALL_LOG")"
+assert_eq "a permalink on another host is refused" "" "$(sclick 1)"
+assert_eq "a shell metacharacter in the url is refused" "" "$(sclick 2)"
+assert_eq "so is a backtick, which the whitelist excludes by construction" "" "$(sclick 3)"
+assert_eq "and a refused thread click still exits 0" "0" "$(cat "$CLICKD/rc")"
+unset TMUX_SIDEBAR_SLACK_BIN TMUX_SLACK_LOG
+
+rm -f "$TMUX_SIDEBAR_ROWMAP"
 rm -f "$TMUX_SIDEBAR_ROWMAP"
 assert_eq "no map at all is not an error" "" "$(click 2)"
 assert_eq "and still exits 0" "0" "$(cat "$CLICKD/rc")"
 unset TMUX_SIDEBAR_ROWMAP TMUX_CALL_LOG
+
+# --- bin/tmux-slack-open ------------------------------------------------------
+# NOTHING HERE PUSHES. Every assertion runs through --dry-run, which is the
+# flag's whole reason for existing: a plain run of this script sent a real
+# notification to a real phone during its own development.
+echo "the slack opener"
+SLACKD="$TMPROOT/slack"
+mkdir -p "$SLACKD/agents.d"
+SO_GOOD='https://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909'
+
+# The drop file the label is looked up from. Written with the otto robot glyph
+# the real producer puts in front of every label -- a private-use codepoint,
+# which is the case the ASCII fold exists for.
+printf '%s' '{"generatedAt":1,"ttlMs":1,"agents":[
+  {"key":"goal:gift-scout","label":"\udb80\udea9 gift-\\x41scout","state":"wait",
+   "thread":"'"$SO_GOOD"'"}]}' > "$SLACKD/agents.d/otto.json"
+
+so() { TMARCHY_AGENTS_DIR="$SLACKD/agents.d" "$DIR/tmux-slack-open" --dry-run "$@" 2>&1; }
+so_rc() { so "$@" >/dev/null 2>&1; printf '%s' "$?"; }
+
+assert_eq "a real permalink is accepted" "0" "$(so_rc "$SO_GOOD")"
+assert_contains "and the dry run names the url it would open" "$SO_GOOD" "$(so "$SO_GOOD")"
+
+# The label comes from the agent RECORD, not from the caller: what the sidebar
+# has to hand is a truncated display string with a glyph and an age padded into
+# it. Asserted as a VALUE -- the fallback is a non-empty string too, so a
+# presence check would pass with the lookup deleted.
+assert_contains "the label is looked up from the drop file by url" 'label gift-' "$(so "$SO_GOOD")"
+# The glyph is gone and the backslash escape with it. `notify` passes every
+# argument through `echo -ne`, so a surviving \x41 would arrive as the letter A
+# and a \n would split the notification title in two.
+assert_eq "the label is folded to ASCII with no backslash left to interpret" \
+    "label gift-x41scout" "$(so "$SO_GOOD" | sed -n 's/^  //; s/^label /label /p' | head -1)"
+
+# A url nobody published falls back rather than failing: the link still works,
+# only the title is generic.
+assert_contains "an unknown url still opens, with a generic title" 'label slack thread' \
+    "$(so 'https://metcalf.slack.com/archives/C0AELJJBJMD/p1784484212601129')"
+
+# Each refusal is its own assertion, because one `case` arm covering several
+# shapes is how a hole stays hidden.
+assert_eq "a permalink on another workspace host is refused" "2" \
+    "$(so_rc 'https://evil.com/archives/C0BJZQ31R34/p1795865945966909')"
+assert_eq "plain http is refused" "2" \
+    "$(so_rc 'http://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909')"
+assert_eq "a slack-looking host under another domain is refused" "2" \
+    "$(so_rc 'https://metcalf.slack.com.evil.test/archives/C0BJZQ31R34/p1795865945966909')"
+assert_eq "a shell metacharacter in the url is refused" "2" \
+    "$(so_rc 'https://metcalf.slack.com/archives/C0BJZQ31R34/p1795865945966909;id')"
+assert_eq "a message id that is not all digits is refused" "2" \
+    "$(so_rc 'https://metcalf.slack.com/archives/C0BJZQ31R34/p17958659459669zz')"
+assert_eq "no argument at all is refused" "2" "$(so_rc)"
+
+# Structural, because both are invariants a behavioural test cannot reach:
+# dry-run never sources the integration, and the error log is only written on
+# the real push path.
+#
+# THE BUG THE FIRST ONE EXISTS FOR: the integration reads $LC_TERMINAL, $TMUX,
+# $INSIDE_EMACS and $PROMPT_COMMAND unguarded, so sourcing it under `set -u`
+# kills the caller outright -- and `|| :` does not catch it, because an unbound
+# variable is shell-fatal rather than a failing command.
+SO_GUARD="$(awk '
+  /^\tset \+u$/           { seen_off = 1 }
+  /^\t\. "\$RC"/           { print (seen_off ? "guarded" : "UNGUARDED"); sourced = 1 }
+  sourced && /^\tset -u$/  { print "restored"; exit }
+' "$DIR/tmux-slack-open" | paste -sd, -)"
+assert_eq "the source of the integration is wrapped in set +u / set -u" "guarded,restored" "$SO_GUARD"
+
+# A curl failure can echo the push URL, which carries the device key, so the
+# integration's output goes to a file this script creates 0600 -- the umask
+# here is 002, so without the explicit mode it would land 0664.
+assert_eq "the error log is created with an explicit 0600" "1" \
+    "$(grep -c 'chmod 600 "\$ERRLOG"' "$DIR/tmux-slack-open")"
+assert_eq "and the integration's output never reaches this script's stderr" "0" \
+    "$(grep -c '\. "\$RC" .*2>&1' "$DIR/tmux-slack-open")"
 
 # --- the wiring ---------------------------------------------------------------
 # Every assertion above calls agent_section directly. This is what proves draw()

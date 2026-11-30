@@ -146,7 +146,9 @@ function laneSince(sup, state) {
 //
 // `lastQuestion` would be the semantically exact field and is not usable: it
 // holds the question TEXT, with no timestamp beside it.
-function goalRegistrySince(slug) {
+// ONE reader, because two functions wanting two fields out of the same file is
+// how a second copy of the slug gate below gets written and then drifts.
+function goalRecord(slug) {
   // The slug becomes a path component. Registry files are named after the
   // slug, so anything that is not slug-shaped must not be able to walk out of
   // that directory. EXCLUDING THE SEPARATOR is what does that work: a bare
@@ -155,13 +157,41 @@ function goalRegistrySince(slug) {
   // not the guard -- measured, by sabotaging each half separately.
   if (typeof slug !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug)) return null
   try {
-    const rec = JSON.parse(fs.readFileSync(
+    return JSON.parse(fs.readFileSync(
       path.join(OTTO, 'data', 'goal-registry', `${slug}.json`), 'utf8'))
-    const t = Date.parse(rec && rec.updated)
-    return Number.isFinite(t) ? t : null
   } catch {
-    return null // no record, unreadable, or a date nobody can parse
+    return null // no record, unreadable, or not JSON
   }
+}
+
+function goalRegistrySince(slug) {
+  const rec = goalRecord(slug)
+  const t = Date.parse(rec && rec.updated)
+  return Number.isFinite(t) ? t : null // no record, or a date nobody can parse
+}
+
+// Where otto talks to a human about this goal, as a Slack permalink the
+// sidebar can hand to the phone. Every one of the 47 live goal records carries
+// both halves, and otto already writes this exact form into the vault, so the
+// shape is copied rather than invented.
+//
+// The DOMAIN is the one piece the registry does not hold. Overridable, but
+// defaulted rather than required: a missing env var must cost nothing, because
+// the alternative is 47 goals that silently stop being clickable.
+const SLACK_DOMAIN = process.env.OTTO_SLACK_DOMAIN || 'metcalf.slack.com'
+
+function goalThread(slug) {
+  const rec = goalRecord(slug)
+  if (!rec) return null
+  const ch = rec.channel
+  const ts = rec.thread_ts
+  // Both validated before they are concatenated, not after. The consumer
+  // (tmarchy/lib/agents.js THREAD_RE) checks the finished string too, and that
+  // is deliberate: this end keeps garbage out of the drop file, that end keeps
+  // it off a command line, and neither relies on the other having run.
+  if (typeof ch !== 'string' || !/^[A-Z0-9]{6,32}$/.test(ch)) return null
+  if (typeof ts !== 'string' || !/^\d{10,20}\.\d{1,9}$/.test(ts)) return null
+  return `https://${SLACK_DOMAIN}/archives/${ch}/p${ts.replace('.', '')}`
 }
 
 // --- reading otto -----------------------------------------------------------
@@ -196,6 +226,9 @@ async function collect(libs) {
       if (!state) continue
       out.push({
         since: laneSince(lane.sup, state) ?? goalRegistrySince(lane.slug),
+        // A goal lives in a Slack thread; a realtime lane does not, which is
+        // why this is on THIS branch only and the lanes below carry no thread.
+        thread: goalThread(lane.slug),
         key: agentKey('goal', lane.slug),
         label: `${ICON_REALTIME} ${shortLabel(lane.slug)}`,
         state,
