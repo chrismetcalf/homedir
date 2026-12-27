@@ -61,6 +61,31 @@ Two findings from that probing, both worth keeping:
   it twice sends a literal prefix — so tmux's `bind ^A select-pane` has
   no equivalent and `cycle_pane_next` stays on `prefix+tab`.
 
+## Clicking stops working — check ShellFish first, not the box
+
+Symptom on 2026-12-26: nothing in herdr's sidebar responded to taps —
+the "new" and "menu" buttons, then no click target at all. The giveaway
+was that it was **equally dead in tmux**, where the tmarchy sidebar's
+click-to-jump binding had always worked.
+
+Cause: the **mouse toggle in Secure ShellFish's keyboard settings**, on
+the client. Nothing on this host was involved.
+
+The check that points at the client rather than the server, and that is
+worth running before touching any config here:
+
+```bash
+tmux show -gv mouse              # on
+tmux show -gv allow-passthrough  # on
+herdr config check               # config: ok  (ui.mouse_capture is true)
+```
+
+All three were already correct while clicking was dead. `mouse_capture`
+is a red herring in particular: it defaults to **true**, so finding it
+true tells you nothing, and setting it does not fix a client that is not
+sending mouse events in the first place. Two different multiplexers
+failing the same way is the signal — they share only the terminal.
+
 ## tmux2herdr-grammar-fixes.patch
 
 [sohilladhani/tmux2herdr](https://github.com/sohilladhani/tmux2herdr) at
