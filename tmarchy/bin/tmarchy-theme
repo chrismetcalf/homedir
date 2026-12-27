@@ -171,6 +171,26 @@ sync_claude_theme() {
     printf '    "autoAcceptShimmer": "%s",\n'  "$done_c"
     printf '    "planMode": "%s",\n'           "$(to_hex "$(theme_val "$conf" remote)")"
     printf '    "thinking": "%s",\n'           "$(to_hex "$(theme_val "$conf" dim)")"
+    # Four more foreground roles, each confirmed against the token reference
+    # at code.claude.com/docs/en/terminal-config rather than guessed:
+    #   text       the body text colour
+    #   inactive   secondary text -- hints, timestamps, disabled items
+    #   subtle     faint borders, dividers and symbols
+    #   suggestion autocomplete suggestions and the selection highlight in
+    #              pickers
+    # These matter beyond Claude Code's own chrome: a mod that asks for a
+    # named colour (flightdeck's "theme" palette asks for exactly these) gets
+    # the base preset's value for any token a theme does not override, which
+    # is why the dashboard read as only half tmarchy.
+    #
+    # `merged` is deliberately ABSENT. flightdeck asks for it, but it is not
+    # in the reference, and an unknown token is silently ignored -- so
+    # emitting it would claim a coverage that does not exist, which is worse
+    # than leaving it out.
+    printf '    "text": "%s",\n'               "$(to_hex "$(theme_val "$conf" fg)")"
+    printf '    "inactive": "%s",\n'           "$(to_hex "$(theme_val "$conf" dim)")"
+    printf '    "subtle": "%s",\n'             "$(to_hex "$(theme_val "$conf" border)")"
+    printf '    "suggestion": "%s",\n'         "$(to_hex "$(theme_val "$conf" accent-muted)")"
     printf '    "bashBorder": "%s",\n'         "$(to_hex "$(theme_val "$conf" remote)")"
     printf '    "secondaryBorder": "%s",\n'    "$(to_hex "$(theme_val "$conf" border)")"
     # The six diff backgrounds are the one thing no semantic token carries: a

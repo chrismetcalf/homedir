@@ -417,6 +417,33 @@ rm -rf "$RO_STATE_DIR"
 # iterates everything matching themes/*.conf.
 rm -f "$SENTINEL_PATH"
 
+# --- the generated Claude Code theme ----------------------------------------
+# Checked across TWO themes, so a token whose value was hardcoded rather than
+# read from the theme cannot pass. Writes land in CLAUDE_CONFIG_DIR, which is
+# the throwaway set at the top of this file.
+echo "claude theme"
+CLAUDE_THEME_JSON="$CLAUDE_CONFIG_DIR/themes/tmarchy.json"
+# The exact set tmarchy claims to cover. An unknown token is SILENTLY ignored
+# by Claude Code, so a typo would otherwise be invisible forever; equally, a
+# token added here without being in the reference is a claim of coverage that
+# does not exist. Equality in both directions is the point.
+EXPECTED_CLAUDE_TOKENS="autoAccept autoAcceptShimmer bashBorder claude diffAdded diffAddedDimmed diffAddedWord diffRemoved diffRemovedDimmed diffRemovedWord error inactive permission permissionShimmer planMode secondaryBorder subtle success suggestion text thinking warning"
+
+for claude_theme in tokyo-night kanagawa; do
+  tmarchy_theme set "$claude_theme" >/dev/null 2>&1
+  assert_eq "$claude_theme emits exactly the confirmed Claude token set" \
+    "$EXPECTED_CLAUDE_TOKENS" \
+    "$(python3 -I -c "import json,sys; print(' '.join(sorted(json.load(open(sys.argv[1]))['overrides'])))" "$CLAUDE_THEME_JSON" 2>/dev/null)"
+
+  # Mapping proofs, not mere presence: each must carry THIS theme's own value.
+  for pair in "subtle:border" "text:fg" "inactive:dim" "suggestion:accent-muted"; do
+    tok="${pair%%:*}"; src="${pair##*:}"
+    assert_eq "$claude_theme: $tok tracks the theme's own $src" \
+      "$(grep -oE "@theme-$src[[:space:]]+\"[^\"]+\"" "$DIR/themes/$claude_theme.conf" | grep -oiE '#[0-9a-f]{6}')" \
+      "$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['overrides'].get(sys.argv[2],''))" "$CLAUDE_THEME_JSON" "$tok" 2>/dev/null)"
+  done
+done
+
 echo "all themes"
 # Ten for the bar, four more the prompt needs. Checked here by SOURCING each
 # theme into a real tmux server, so this catches a file that does not parse as
