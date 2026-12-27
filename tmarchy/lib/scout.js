@@ -443,7 +443,15 @@ function windowSums(panesRaw, paneCount) {
 // capture-pane sweeps — so the tab colours and the summary would share a
 // mapping but not a snapshot, and could disagree. One call per tick makes them
 // literally the same numbers, and halves the ticker's fork count into the
-// bargain. There is no cross-tick cache: the process exits in a few hundred ms.
+// bargain. There is no cross-tick cache: a tick exits in a few hundred ms.
+//
+// A LONG-LIVED consumer must call resetScoutStates() itself, once per refresh.
+// tmarchy-dashboard did not, and "once per process" became once per three DAYS:
+// started 16s after the 2026-12-17 reboot, before any tmux server existed, it
+// memoized the legitimate "scout absent" zero and served no pane agents until
+// it was restarted. The providers beside them stayed correct, because
+// readProviders reads a file and is not memoized -- so it looked like a scout
+// bug rather than a caching one.
 let memo // undefined = not computed yet; null is a legitimate computed value
 
 function scoutAll() {

@@ -36,6 +36,7 @@ const crypto = require('crypto')
 const HERE = path.dirname(fs.realpathSync(__filename))
 const { liveRoster } = require(path.join(HERE, '..', 'lib', 'roster'))
 const { payload, readPalette } = require(path.join(HERE, '..', 'lib', 'dashboard'))
+const { resetScoutStates } = require(path.join(HERE, '..', 'lib', 'scout'))
 
 const PORT = parseInt(process.env.TMARCHY_DASHBOARD_PORT || '8787', 10)
 const BIND = process.env.TMARCHY_DASHBOARD_BIND || '0.0.0.0'
@@ -131,6 +132,22 @@ let cachedAt = 0
 let computations = 0
 function roster(now) {
   if (cache && now - cachedAt < MIN_INTERVAL) return cache
+  // scout's memo is per-PROCESS, and its comment says why that is right: one
+  // snapshot per tick keeps the tab colours and the summary from describing
+  // different moments, "the process exits in a few hundred ms". This process
+  // does not. Without this line the service computes scout ONCE, for its whole
+  // lifetime: started 16s after the 2026-12-17 reboot, before any tmux server
+  // existed, it took the legitimate "scout absent" zero and served no pane
+  // agents at all for three days, while the otto providers beside them stayed
+  // live because readProviders reads a file and is not memoized. It recurred
+  // on 2026-12-25. Restarting the service was the only thing that cleared it,
+  // which is exactly why "just restart it" kept looking like a fix.
+  //
+  // It belongs HERE, below the floor's early return, not above it: above, every
+  // request from every device would sweep scout, which is the fork storm the
+  // floor exists to prevent. Below, scout is swept at most once per
+  // MIN_INTERVAL no matter how many devices are polling.
+  resetScoutStates()
   cache = liveRoster({ now })
   cachedAt = now
   computations++

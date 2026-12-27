@@ -89,8 +89,12 @@ test('window state takes the highest-priority pane in the window', () => {
 
 // The tab colours and the agents summary must be the same numbers from the same
 // snapshot, not two readings of a file another process rewrites continuously.
-// One memo per process; the process exits after a few hundred ms, so there is
-// no cross-tick staleness to worry about.
+// One memo per process. For a tick that exits in a few hundred ms there is no
+// cross-tick staleness to worry about; for a long-lived service there is, and
+// it is the SERVICE's job to call resetScoutStates() per refresh. This test
+// pins the memo and the reset. It cannot see whether a caller actually resets
+// -- tmarchy-dashboard did not for three days while this test stayed green --
+// so that wiring is asserted structurally in tmarchy-selftest instead.
 test('scoutStates is computed once per process', () => {
   resetScoutStates()
   const first = scoutStates()

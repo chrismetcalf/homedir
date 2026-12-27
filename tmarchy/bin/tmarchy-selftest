@@ -693,6 +693,25 @@ else
 	fail "the service is executable" "executable" "not executable"
 fi
 
+# The scout memo is per-PROCESS: tmarchy/lib/scout.js says "Memoized for the
+# life of the process ... the process exits in a few hundred ms". True of a
+# tick; this service runs for days. On 2026-12-17 it computed scout states once,
+# 16 seconds after a reboot and before any tmux server existed, took the
+# legitimate "scout absent" zero, and served it for three days -- every otto
+# provider stayed live (readProviders reads a file and is NOT memoized) while
+# every tmux pane was missing, which is what made it read as "otto works, my
+# sessions do not". It recurred on 2026-12-25. So roster() must clear the memo,
+# and clear it INSIDE the floor's miss branch: above the early return it would
+# sweep scout once per request per device, which is the fork storm the floor
+# exists to prevent. The ORDER is the assertion -- early return, reset,
+# recompute -- because each of the three ways this regresses (line deleted,
+# line moved above the return, reset placed after the recompute it is meant to
+# precede) changes it.
+assert_eq "roster() clears the per-tick scout memo inside the floor, before recomputing" \
+	"return cache resetScoutStates liveRoster return cache" \
+	"$(awk '/^function roster\(/,/^}/' "$DIR/bin/tmarchy-dashboard" |
+		grep -oE 'return cache|resetScoutStates|liveRoster' | tr '\n' ' ' | sed 's/ *$//')"
+
 # git check-ignore exits 0 only when the path really is ignored, so this is a
 # positive assertion about the rule and not a grep of the file's text.
 if git -C "$DIR/.." check-ignore -q tmarchy/dashboard/firmware/include/secrets.h; then
