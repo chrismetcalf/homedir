@@ -89,6 +89,55 @@ whitelists `!.claude/hooks/` precisely so hook scripts ship with the
 settings that reference them. A fresh checkout gets the skill but not the
 hook, and would need `herdr integration install claude` run by hand.
 
+## `prefix+u` is bin/herdr-goto, not herdr's navigator
+
+`prefix+u` opens **`bin/herdr-goto`**, a popup port of `bin/tmux-goto`.
+herdr's own navigator is still there on **`prefix+g`**, its default key.
+
+Why both: the native picker has no frecency ordering and does not start
+in search mode. This one does, and promotes agents blocked on a human.
+
+- Rows come from `herdr api snapshot` -- `pane_id`, `workspace_id`,
+  `tab_id`, `agent`, `agent_status`, `terminal_title_stripped`.
+- Order is two-tier: `blocked` agents first, then frecency, with
+  frecency deciding *within* each tier so the tiers cost no ordering.
+- States are printed in tmarchy's vocabulary (wait/busy/done/idle), not
+  herdr's (blocked/working/done/idle/unknown). A picker that renamed
+  them would be the one place in this repo they disagree.
+- Jumping is `herdr agent focus <pane_id>`. The CLI's `herdr pane focus`
+  is **direction-only** (`--direction left|right|up|down`), which looks
+  like arbitrary panes are unreachable; they are not. `agent focus` takes
+  a target, and `pane.focus` exists over the socket API.
+
+**It is NOT alt-tab.** `tmux-goto` pins the previously-active window to
+row 1, so `prefix+u` Enter is a toggle. Reproducing that needs
+focus-change tracking and `herdr api` exposes only `snapshot` and
+`schema` -- no event stream. (The socket schema does carry
+`subscription_event`, so a daemon could.) Instead the picker EXCLUDES
+the focused pane and lets frecency rank the rest, which makes row 1 the
+pane you most recently jumped to. A focus change made some other way is
+invisible to it.
+
+Two traps recorded while building it, both verified rather than assumed:
+
+- **The key move had to be explicit.** A herdr key collision *silently
+  disables* one binding, and `herdr config check` does **not** flag a
+  clash against an unstated default. Leaving `goto` implicit on
+  `prefix+g` would have been exactly the kind of thing that stops
+  working without a word.
+- **`local a="$1" b="$a"` dies under `set -u`.** bash marks every name
+  in one `local` statement local-and-unset *before* evaluating any
+  initializer, so the later initializer sees `a: unbound variable`. This
+  bit the suite's own sabotage harness. Split the declaration.
+
+`herdr-goto` resolves bare because the herdr server's cached PATH carries
+`/home/krezel/bin` -- checked against `/proc/<pid>/environ`, not assumed.
+That PATH is captured at server START, so if it ever stops resolving,
+suspect the server environment, not the script.
+
+Tests: `bin/herdr-goto-selftest`, 9 checks each sabotage-proved (18
+assertions). Run it after touching either file.
+
 ## The Go To picker: press `/` to search
 
 `prefix+u` here (herdr's `goto`, moved off its default `prefix+g` onto

@@ -116,11 +116,13 @@ split_vertical = "prefix+|"
 reload_config = "prefix+r"
 # tmux: bind s choose-tree
 workspace_picker = "prefix+s"
-# tmux: bind u run-shell -b "... tmux-goto"  -- the frecency pane/window picker.
-# herdr's built-in session navigator is the nearest thing it has, so it takes
-# the key. NOT equivalent: no frecency ordering, no previously-active row
-# pinned to row 1, no wait-first promotion. See docs/herdr/README.md.
-goto = "prefix+u"
+# herdr's own session navigator, back on its DEFAULT key. prefix+u now opens
+# bin/herdr-goto instead (see the keys.command block below). Stated explicitly
+# rather than deleted: a key collision in herdr SILENTLY DISABLES one of the
+# two bindings, and `herdr config check` does not flag a clash against an
+# unstated default, so an implicit prefix+g is exactly the kind of thing that
+# would stop working without a word.
+goto = "prefix+g"
 # tmux: bind '~' run-shell -b 'tmux-scout-next-wait' -- jump to the next agent
 # that is blocked on a human. herdr has no "next WAITING agent" action, but
 # next_agent over the priority-sorted panel above lands in much the same place.
@@ -242,3 +244,21 @@ description = "lazydocker"
 # advanced.scrollback_limit_bytes default (10 MB) is left alone --
 # it is far more generous than tmux's 2000-line default anyway.
 # =====================================================================
+
+# tmux: bind u run-shell -b "... tmux-goto" -- the frecency pane picker.
+# bin/herdr-goto is the port: rows from `herdr api snapshot`, blocked agents
+# promoted, frecency within each tier, and it opens IN search mode, which the
+# native navigator does not (it wants `/` pressed first).
+#
+# `herdr-goto` resolves bare because the herdr server's cached PATH carries
+# /home/krezel/bin -- checked, not assumed. That PATH is captured at server
+# START, so if this ever stops resolving, suspect the server's environment
+# rather than the script: it is the same trap that ran a stale root-owned
+# claude from June in tmux windows launched from a binding.
+[[keys.command]]
+key = "prefix+u"
+type = "popup"
+command = "herdr-goto"
+width = "80%"
+height = "60%"
+description = "goto pane (frecency)"

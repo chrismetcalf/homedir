@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# herdr-goto -- the frecency pane picker for herdr, on prefix + u.
+#
+# herdr HAS a session navigator (keys.goto). This is not a replacement for it
+# out of taste: the native picker has no frecency ordering and does not start
+# in search mode -- it needs `/` pressed before it will filter, which is the
+# step an fzf picker gives for free. Both are reachable; the native one keeps
+# its own default key, prefix + g.
+#
+# The ordering is tmarchy's, in two tiers:
+#   1. agents BLOCKED on a human, because that is the row worth acting on;
+#   2. everything else, most-used-first by frecency.
+# Within each tier frecency decides, so the tiers never cost you the ordering.
+#
+# NOT alt-tab. bin/tmux-goto pins the previously-active window to row 1, so
+# prefix+u then Enter is a toggle. Reproducing that needs focus-change
+# tracking, and herdr's CLI exposes no event stream -- `herdr api` has only
+# `snapshot` and `schema`. (The socket schema does carry subscription_event,
+# so a daemon could; that is not this.) What this does instead is EXCLUDE the
+# focused pane and let frecency rank the rest, which makes row 1 the pane you
+# most recently jumped to and gets the two-pane bounce right without tracking
+# anything. A focus change made some other way is invisible to it.
+
+set -euo pipefail
+
+# Siblings by path, never through $PATH: ~/bin may not be linked yet, which is
+# the trap homedir-setup exists for.
+HERDR_GOTO_DIR=${HERDR_GOTO_DIR:-$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}
+# shellcheck source=/dev/null
+. "$HERDR_GOTO_DIR/lib/tmux-frecency.sh"
+
+# Resolved at CALL time, never captured at source time. The selftest overrides
+# both after sourcing this file; a source-time capture would ignore the
+# override and drive the REAL herdr, which is how tmux-gen's CLAUDE_BIN once
+# billed every test run against the real claude binary.
+herdr_bin() { printf '%s' "${HERDR_BIN:-herdr}"; }
+fzf_bin()   { printf '%s' "${FZF_BIN:-fzf}"; }
+
+# tmarchy's vocabulary, not herdr's. herdr says blocked/working/done/idle;
+# the bar, prefix + ~ and tmux-agents-rows have said wait/busy/done/idle for
+# years, and a picker that renamed them would be the one place they disagree.
+HERDR_GOTO_PY='
+import json, sys, unicodedata
+
+STATE = {"blocked": "wait", "working": "busy", "done": "done",
+         "idle": "idle", "unknown": "idle"}
+
+def clean(s, limit):
+    # Nothing reaches a command line or a terminal unvalidated. A pane title
+    # is set by whatever runs in the pane, so it is untrusted input: a control
+    # byte here would reach fzf and the terminal.
+    s = "".join(c for c in (s or "") if not unicodedata.category(c).startswith("C"))
+    s = s.replace("\t", " ").strip()
+    return s[:limit]
+
+snap = json.load(sys.stdin)["result"]["snapshot"]
+focused = snap.get("focused_pane_id")
+for p in snap.get("panes", []):
+    pid = p.get("pane_id") or ""
+    if not pid or pid == focused:
+        continue
+    state = STATE.get(p.get("agent_status") or "unknown", "idle")
+    where = "%s:%s" % (p.get("workspace_id") or "?", (p.get("tab_id") or "?").split(":")[-1])
+    agent = clean(p.get("agent") or "-", 10)
+    title = clean(p.get("terminal_title_stripped") or p.get("cwd") or "", 48)
+    disp = "%-4s  %-10s  %-10s  %s" % (state, where, agent, title)
+    print("%s\t%s\t%s" % (state, disp, pid))
+'
+
+# Rows from a snapshot on stdin: <state> TAB <display> TAB <pane_id>.
+# Split from any herdr call so the suite can drive it with a fixture.
+herdr_goto_rows() { python3 -I -c "$HERDR_GOTO_PY"; }
+
+# The frecency key is the LAST field, matching tmux-goto.
+herdr_goto_key() { printf '%s' "${1##*$'\t'}"; }
+
+# Blocked agents first, frecency within each tier. Returns rows unchanged in
+# shape -- only their order moves.
+herdr_goto_order() {
+    local rows="${1:-}" file="${2:-}" waiting rest
+    [ -n "$rows" ] || return 0
+    waiting=$(printf '%s\n' "$rows" | awk -F'\t' '$1 == "wait"')
+    rest=$(printf '%s\n' "$rows" | awk -F'\t' '$1 != "wait" && NF')
+    [ -z "$waiting" ] || frecency_sort "$waiting" "$file" herdr_goto_key
+    [ -z "$rest" ]    || frecency_sort "$rest"    "$file" herdr_goto_key
+}
+
+main() {
+    local file rows picked pane
+    file=$(frecency_path herdr-goto)
+
+    rows=$("$(herdr_bin)" api snapshot 2>/dev/null | herdr_goto_rows) || rows=""
+    if [ -z "$rows" ]; then
+        printf 'herdr-goto: no other panes\n' >&2
+        return 1
+    fi
+    rows=$(herdr_goto_order "$rows" "$file")
+
+    # --tiebreak=index is NOT optional: fzf's default tiebreak is `length`,
+    # which would silently override the ordering above the moment you type.
+    picked=$(printf '%s\n' "$rows" | "$(fzf_bin)" \
+        --delimiter=$'\t' --with-nth=2 --nth=2 \
+        --tiebreak=index --no-multi --prompt='goto> ' \
+        --header='enter: focus   esc: cancel') || return 0
+    [ -n "$picked" ] || return 0
+
+    pane=$(herdr_goto_key "$picked")
+    # Validate before it reaches a command line: herdr pane ids are w<N>:p<N>.
+    case "$pane" in
+        w[0-9]*:p[0-9]*) ;;
+        *) printf 'herdr-goto: refusing malformed pane id: %s\n' "$pane" >&2; return 1 ;;
+    esac
+
+    frecency_record "$file" "$pane"
+    "$(herdr_bin)" agent focus "$pane" >/dev/null
+}
+
+[ "${HERDR_GOTO_LIB:-}" = "1" ] || main "$@"
