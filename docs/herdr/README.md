@@ -61,6 +61,34 @@ Two findings from that probing, both worth keeping:
   it twice sends a literal prefix — so tmux's `bind ^A select-pane` has
   no equivalent and `cycle_pane_next` stays on `prefix+tab`.
 
+## The two Claude-side pieces, which are not the same thing
+
+**The skill** — `.claude/skills/herdr/SKILL.md`, which teaches Claude to
+drive panes, tabs and workspaces. It is **generated**, not written:
+
+```bash
+herdr --skill > ~/.claude/skills/herdr/SKILL.md
+```
+
+It ships its own YAML frontmatter, so the output drops straight in. Being
+generated, it goes stale when herdr updates — regenerate it after
+`herdr update` and commit the diff. It self-gates on `HERDR_ENV=1` and
+refuses to act outside a herdr pane.
+
+**The integration hook** — a different thing with a confusingly similar
+name. `herdr integration install claude` writes
+`~/.claude/hooks/herdr-agent-state.sh`, which is what reports agent state
+(working / blocked / done) into herdr's sidebar. Check it with:
+
+```bash
+herdr integration status      # claude: current (v11)
+```
+
+Note that hook is currently **untracked**, even though `.gitignore`
+whitelists `!.claude/hooks/` precisely so hook scripts ship with the
+settings that reference them. A fresh checkout gets the skill but not the
+hook, and would need `herdr integration install claude` run by hand.
+
 ## Clicking stops working — check ShellFish first, not the box
 
 Symptom on 2026-12-26: nothing in herdr's sidebar responded to taps —
