@@ -3,13 +3,46 @@
 Notes on the herdr config here, and a patch for the tmux converter that
 produced its first draft. Written 2026-12-26.
 
-## Where the config lives — and does NOT live
+## Where the config lives
 
-`~/.config/herdr/config.toml` is a **real file, not a symlink into this
-repo**. `gitfix` links the entries of `.homedir/.config/` into
-`~/.config/`, and there is no `.config/herdr/` here, so herdr's config is
-the one piece of this setup that is neither version-controlled nor backed
-up with the rest. Worth knowing before editing it.
+`.config/herdr/config.toml` is tracked here, and `~/.config/herdr/config.toml`
+is a **symlink to it**, so the live file and the repo copy cannot drift.
+
+`~/.config/herdr/` itself stays a **real directory**, deliberately. gitfix
+links `.config/` one entry deep — `~/.config/<name>` becomes a symlink to
+`.homedir/.config/<name>` — so linking `herdr` wholesale would put herdr's
+sockets, its 340 KB server log, `session.json` and `session-snapshots/`
+inside the repo. Linking the single file keeps all of that out, at the
+cost of two things worth knowing:
+
+- **`bin/gitfix` prints one line about it every run**: `herdr in
+  …/.homedir/.config is also in .`. That is `dircombine` declining to
+  replace a real directory with a symlink — verified against its source
+  and by running it on a scratch pair: it warns, links genuinely new
+  entries as usual, and leaves the existing directory untouched. The line
+  is informational, not a failure.
+- **A fresh host will not create the file symlink.** `homedir-setup` does
+  not know about it. Until it does, a new machine needs:
+
+  ```bash
+  mkdir -p ~/.config/herdr
+  ln -s ~/.homedir/.config/herdr/config.toml ~/.config/herdr/config.toml
+  ```
+
+`.gitignore` carries `.config/herdr/*` with a `!config.toml` exception as a
+guard, so that if the whole directory is ever linked in, the sockets and
+logs still cannot be committed by accident.
+
+## What is NOT tracked
+
+Everything else in `~/.config/herdr/` is runtime and stays on the host:
+`herdr.sock` and `herdr-client.sock`, `herdr.sock.agent` (a symlink into
+`~/.ssh/agent/`), `herdr-server.log`, `herdr-client.log`, `session.json`,
+`session-snapshots/` and `.plugins.lock`. The previous 69-byte config is
+kept beside them as `config.toml.bak`.
+
+`~/.login-multiplexer` is also per-host and untracked — it chooses what
+`.zlogin` attaches on SSH login. See the comments in `.zlogin`.
 
 The installed config was generated from `.tmux.conf` and hand-corrected;
 the previous 69-byte file is at `~/.config/herdr/config.toml.bak`.

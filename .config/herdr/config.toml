@@ -1,0 +1,170 @@
+# herdr config generated from ~/.homedir/.tmux.conf
+#
+# Produced with sohilladhani/tmux2herdr (v0.2.0) for the inventory, then
+# hand-corrected against herdr 0.9.5's actual schema. Four things the raw
+# converter output got wrong, for the record:
+#   - it emitted a [hooks] section and theme.status_bg/status_fg, none of
+#     which exist in herdr 0.9.5 ("herdr config check" rejects all three);
+#   - it turned `run-shell -b "cmd"` into a command literally starting
+#     with `-b`, which cannot run;
+#   - it emitted raw tmux verbs (send-prefix, last-window, break-pane,
+#     if-shell) as type="shell" commands -- they are tmux commands, not
+#     shell commands, and there is no tmux inside herdr to receive them;
+#   - it skipped every display-popup binding, though herdr supports
+#     popups natively via type = "popup".
+#
+# Only genuinely portable settings are carried over. Roughly 70% of the
+# tmux config is tmarchy / tpm / sidebar / scout machinery that has no
+# herdr meaning at all; it is listed at the bottom rather than faked.
+
+
+# Carried over from the previous ~/.config/herdr/config.toml, not from tmux.
+onboarding = false
+
+
+# ---------------------------------------------------------------- theme
+[theme]
+# tmarchy is on "tokyo-night" (tmarchy-theme current), and herdr ships a
+# built-in theme of the same name. Same palette the rest of the setup
+# already uses: nvim tokyonight-night, bat tokyonight_night, p10k, and the
+# tmarchy bar -- all #1a1b26 / #c0caf5.
+#
+# NB: the tmux config's `set -gu status-bg` / `-gu status-fg` lines are
+# UNSETS, deliberately handing the bar to tmarchy. The converter read them
+# as "set to empty" and emitted theme.status_bg = "" -- dropped here.
+name = "tokyo-night"
+# Also carried over from the previous config (was already set there).
+auto_switch = false
+
+
+# ------------------------------------------------------------------- ui
+[ui]
+# tmux: set-option -g mouse on
+mouse_capture = true
+
+
+# ----------------------------------------------------------------- keys
+[keys]
+# tmux: set -g prefix C-a  (+ unbind C-b)
+prefix = "ctrl+a"
+
+# --- carried over directly from tmux ---------------------------------
+# tmux: bind - split-window -v   (stacked split)
+# Same key as herdr's own default; "prefix+-" and "prefix+minus" are one key.
+split_horizontal = "prefix+-"
+# tmux: bind | split-window -h   (side-by-side split); frees herdr's prefix+v
+split_vertical = "prefix+|"
+# tmux: bind r source-file ~/.tmux.conf \; display "reloaded"
+reload_config = "prefix+r"
+# tmux: bind s choose-tree
+workspace_picker = "prefix+s"
+# tmux: bind W run-shell -b 'tmux-sidebar-toggle'
+# (tmarchy's window sidebar; herdr's own sidebar is the nearest analogue)
+toggle_sidebar = "prefix+W"
+
+# --- herdr defaults displaced by the four lines above ------------------
+# Each of these would otherwise silently collide: herdr keeps one binding
+# and disables the other without warning, and "herdr config check" does
+# NOT flag a clash against an unstated default. So they are moved
+# explicitly rather than left to chance.
+resize_mode      = "prefix+shift+r"  # was prefix+r      -> reload_config
+settings         = "prefix+shift+s"  # was prefix+s      -> workspace_picker
+rename_workspace = "prefix+ctrl+w"   # was prefix+shift+w -> toggle_sidebar
+edit_scrollback  = "prefix+shift+e"  # was prefix+e      -> yazi popup below
+new_worktree     = "prefix+ctrl+g"   # was prefix+shift+g -> lazygit popup
+close_workspace  = "prefix+ctrl+d"   # was prefix+shift+d -> lazydocker popup
+
+# --- left at herdr's defaults, on purpose ------------------------------
+# focus_pane_left/down/up/right default to prefix+h/j/k/l, which is already
+# what tmux-pain-control and vim-tmux-navigator give you -- the tmux config
+# binds no h/j/k/l itself, so there is nothing to translate and the
+# defaults are already correct.
+#
+# cycle_pane_next: tmux has `bind ^A select-pane -t :.+` (prefix then C-a).
+# herdr RESERVES prefix+ctrl+a -- pressing the prefix twice sends a literal
+# prefix key -- so that chord cannot be rebound. Left at herdr's default
+# prefix+tab. Set it to something else here if prefix+tab is wrong for you.
+
+
+# ------------------------------------------- popup tools (tmux popups)
+# The tmux config runs these through `display-popup`; herdr has the same
+# idea as type = "popup". Only the four host-generic tools are carried
+# over -- all four are installed on this machine. The tmux-specific
+# pickers are not (see the bottom of this file).
+
+# tmux: bind G display-popup -E -w 90% -h 90% -d '#{pane_current_path}' '~/bin/tmux-popup lazygit'
+[[keys.command]]
+key = "prefix+shift+g"
+type = "popup"
+command = "lazygit"
+width = "90%"
+height = "90%"
+description = "lazygit"
+
+# tmux: bind e display-popup -E -w 90% -h 90% -d '#{pane_current_path}' '~/bin/tmux-popup yazi'
+[[keys.command]]
+key = "prefix+e"
+type = "popup"
+command = "yazi"
+width = "90%"
+height = "90%"
+description = "yazi file manager"
+
+# tmux: bind B ... 'display-popup -E -w 90% -h 90% "~/bin/tmux-dropdown _btop btop"'
+# (the tmux version is a dropdown-session toggle; herdr has no dropdown
+#  sessions, so this is the plain popup half of that binding)
+[[keys.command]]
+key = "prefix+shift+b"
+type = "popup"
+command = "btop"
+width = "90%"
+height = "90%"
+description = "btop"
+
+# tmux: bind D ... 'display-popup -E -w 90% -h 90% "~/bin/tmux-dropdown _docker lazydocker"'
+[[keys.command]]
+key = "prefix+shift+d"
+type = "popup"
+command = "lazydocker"
+width = "90%"
+height = "90%"
+description = "lazydocker"
+
+
+# =====================================================================
+# NOT TRANSLATED -- and why. Nothing below is a herdr gap to work around;
+# these are tmux concepts herdr does not have, or tmux-only tooling.
+#
+# tmarchy / sidebar / scout (the bulk of the config):
+#   @sidebar*, @scout-key, @tmarchy-ssh-rename, status-interval,
+#   every set-hook (after-new-window[1], window-resized,
+#   client-session-changed, ...), bind -n MouseDown1Pane sidebar click.
+#   herdr 0.9.5 has no hooks section and no tmux status line.
+#
+# tpm and its plugins:
+#   @plugin tpm / sensible / pain-control / logging / yank / open /
+#   prefix-highlight / vim-tmux-navigator / autoreload / fzf /
+#   which-key / extrakto / scout, plus run '~/.tmux/plugins/tpm/tpm'.
+#
+# tmux-only pickers (they shell out to tmux, so they cannot work here):
+#   prefix+g tmux-gen, prefix+u tmux-goto, prefix+f tmux-files,
+#   prefix+S tmux-ssh, prefix+p tmux-cmd, prefix+A tmux-agents,
+#   prefix+Z tmarchy-saver, prefix+V the vault-console prompt.
+#
+# tmux options with no herdr equivalent:
+#   mode-keys vi, base-index 1, renumber-windows, detach-on-destroy,
+#   monitor-activity, visual-activity, automatic-rename, set-titles,
+#   allow-passthrough, update-environment, lock-command/lock-after,
+#   window-style / pane-border-style (herdr themes handle this),
+#   the three PATH-prepend `run` guards.
+#
+# tmux bindings with no herdr equivalent:
+#   bind a send-prefix   (herdr: press the prefix twice)
+#   bind Space last-window  (herdr has no last-tab action)
+#   bind b break-pane       (herdr has no break-pane)
+#   bind Escape ... display-popup -C  (herdr popups close on exit)
+#
+# history-limit is never set in the tmux config, so herdr's own
+# advanced.scrollback_limit_bytes default (10 MB) is left alone --
+# it is far more generous than tmux's 2000-line default anyway.
+# =====================================================================

@@ -90,6 +90,15 @@ bin/nvim
 .config/xm1
 .xmonad/xmonad-arm-linux
 
+# herdr: the config IS tracked; everything else the session manager writes
+# into that directory is runtime. Only config.toml is symlinked into
+# ~/.config/herdr (which stays a real dir holding the sockets), so none of
+# this should appear -- these are a guard in case the whole directory is
+# ever linked in, when herdr would write its sockets and logs straight
+# into the repo.
+.config/herdr/*
+!.config/herdr/config.toml
+
 # The CYD display firmware: wifi credentials and this device's bearer token.
 # secrets.h.example is the committed template.
 tmarchy/dashboard/firmware/include/secrets.h
