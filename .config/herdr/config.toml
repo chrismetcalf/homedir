@@ -59,6 +59,34 @@ mouse_capture = true
 # which herdr has natively. "spaces" is the default and groups by workspace.
 agent_panel_sort = "priority"
 
+# tmux: bind V ... command-prompt -p "vault session name:" -- name the session
+# up front rather than renaming it later. herdr asks for tab names by default
+# but not workspace names.
+prompt_new_workspace_name = true
+
+# The nearest thing herdr has to tmarchy's status bar: ordered entries at the
+# right edge of the tab bar. Deliberately minimal.
+#
+# EVERY command entry carries an explicit interval_seconds. An unbounded
+# command in a status bar is the 2026-08-21 fork storm exactly (1,180 forks/sec
+# at 73% idle CPU, from a per-redraw #() in the tmux bar); herdr does not
+# document its default interval, so it is never left implicit here.
+#
+# Only `load` is pulled across from tmarchy/segments.d. The others were
+# considered and rejected on purpose:
+#   agents, branch -- redundant: herdr's sidebar already shows agent state, and
+#                     its space rows already carry branch and git_status.
+#   battery        -- this host is a server.
+#   tokens         -- bin/tmarchy-tokens measured at 4.47s wall, 93% of a core.
+#                     In a bar segment that is the fork storm with extra steps.
+#   usage          -- bin/tmarchy-usage is cheap (0.18s) but produced no output
+#                     on this host, so wiring it would just show a blank.
+tab_bar_right = [
+  { type = "command", command = "cut -d' ' -f1 /proc/loadavg", interval_seconds = 10 },
+  { type = "hostname" },
+  { type = "datetime" },
+]
+
 # Surface a background agent changing state -- the tmarchy-widget idea.
 # delivery also accepts "terminal" (ask the outer terminal to raise a desktop
 # notification, which is the one to try for ShellFish push) and "system".
@@ -99,6 +127,10 @@ goto = "prefix+u"
 # Unset by default. previous_agent takes the unshifted partner key (~ is
 # shift+backtick), and backtick is tmarchy's own @scout-key.
 next_agent = "prefix+~"
+# tmux: bind A run-shell -b "... tmux-agents" -- the agent picker. herdr has no
+# picker action, but focus_agent is an indexed jump straight to an agent row,
+# which is the same destination in one keystroke. Unset by default.
+focus_agent = "prefix+alt+1..9"
 previous_agent = "prefix+backtick"
 # tmux: bind W run-shell -b 'tmux-sidebar-toggle'
 # (tmarchy's window sidebar; herdr's own sidebar is the nearest analogue)
