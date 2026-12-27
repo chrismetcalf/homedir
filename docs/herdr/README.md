@@ -135,7 +135,32 @@ Two traps recorded while building it, both verified rather than assumed:
 That PATH is captured at server START, so if it ever stops resolving,
 suspect the server environment, not the script.
 
-Tests: `bin/herdr-goto-selftest`, 9 checks each sabotage-proved (18
+### `--with-nth` and `--nth` do not compose
+
+The first build searched nothing at all. `--with-nth=2` does not merely
+change what is *displayed*: it REPLACES the string fzf works on with
+field 2 alone. `--nth=2` then indexes into that already-transformed
+string, pointing at a field that no longer exists, so every query
+matched zero rows. Use one or the other, not both.
+
+This is a silent failure in the worst way -- fzf reports no error, the
+picker opens correctly, rows render, and only typing reveals it.
+
+### Colour comes from tmarchy's generated state
+
+`ansi_for` is reused from `bin/lib/tmux-theme.sh` rather than re-inlined;
+it has one home, and byte-identical copies of it once drifted. But
+`theme_load` reads `tmux show -g`, and there is no tmux here, so the
+palette is sourced from `~/.local/state/tmarchy/current.sh`
+(`TMARCHY_WAIT/_BUSY/_DONE/_DIM/_ACCENT`). That means the picker follows
+`tmarchy-theme sync` exactly like the bar, nvim, bat and the prompt.
+
+Painting is a SEPARATE stage from row building, on purpose. The rows stay
+free of control bytes, which is what lets the suite assert that nothing
+escapes from an untrusted pane title -- an assertion that colouring
+inside the row builder would make impossible to state.
+
+Tests: `bin/herdr-goto-selftest`, 12 checks each sabotage-proved (24
 assertions). Run it after touching either file.
 
 ## The Go To picker: press `/` to search

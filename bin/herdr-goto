@@ -28,6 +28,20 @@ set -euo pipefail
 HERDR_GOTO_DIR=${HERDR_GOTO_DIR:-$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}
 # shellcheck source=/dev/null
 . "$HERDR_GOTO_DIR/lib/tmux-frecency.sh"
+# ansi_for has ONE home. It existed as byte-identical copies once and they
+# stayed in step by luck; re-inlining the hex->ANSI conversion here would be
+# the same mistake. Guarded because a fresh checkout may not have bin/lib
+# linked yet, in which case the picker runs uncoloured rather than dying.
+# shellcheck source=lib/tmux-theme.sh
+[ -r "$HERDR_GOTO_DIR/lib/tmux-theme.sh" ] && . "$HERDR_GOTO_DIR/lib/tmux-theme.sh"
+
+# The palette comes from tmarchy's GENERATED state, not from `tmux show -g`
+# the way theme_load does: there is no tmux here. Reading current.sh means the
+# picker follows `tmarchy-theme sync` like the bar, nvim, bat and the prompt,
+# so switching tmarchy themes moves it too.
+HERDR_GOTO_THEME=${HERDR_GOTO_THEME:-$HOME/.local/state/tmarchy/current.sh}
+# shellcheck source=/dev/null
+[ -r "$HERDR_GOTO_THEME" ] && . "$HERDR_GOTO_THEME"
 
 # Resolved at CALL time, never captured at source time. The selftest overrides
 # both after sourcing this file; a source-time capture would ignore the
@@ -85,6 +99,35 @@ herdr_goto_order() {
     [ -z "$rest" ]    || frecency_sort "$rest"    "$file" herdr_goto_key
 }
 
+# Colour is added HERE, never in herdr_goto_rows. Keeping the rows clean is
+# what lets the suite assert that no control byte survives from an untrusted
+# pane title -- an assertion that painting inside the row builder would make
+# impossible to state.
+herdr_goto_paint() {
+    local cw cb cd cdim cacc reset=""
+    cw=$(ansi_for "${TMARCHY_WAIT:-}"   2>/dev/null) || cw=""
+    cb=$(ansi_for "${TMARCHY_BUSY:-}"   2>/dev/null) || cb=""
+    cd=$(ansi_for "${TMARCHY_DONE:-}"   2>/dev/null) || cd=""
+    cdim=$(ansi_for "${TMARCHY_DIM:-}"  2>/dev/null) || cdim=""
+    cacc=$(ansi_for "${TMARCHY_ACCENT:-}" 2>/dev/null) || cacc=""
+    [ -z "$cw$cb$cd$cdim$cacc" ] || reset=$(printf '\033[0m')
+
+    awk -F'\t' -v OFS='\t' -v cw="$cw" -v cb="$cb" -v cd="$cd" \
+        -v cdim="$cdim" -v cacc="$cacc" -v r="$reset" '
+        {
+            c = cdim
+            if      ($1 == "wait") c = cw
+            else if ($1 == "busy") c = cb
+            else if ($1 == "done") c = cd
+            # The display field is "%-4s  %-10s  %-10s  %s": state, where,
+            # agent, title. Tint the state and the location, leave the title
+            # alone so the thing you are reading stays at full contrast.
+            state = substr($2, 1, 4); restof = substr($2, 5)
+            where = substr(restof, 1, 12); tail = substr(restof, 13)
+            print $1, c state r cacc where r tail, $3
+        }'
+}
+
 main() {
     local file rows picked pane
     file=$(frecency_path herdr-goto)
@@ -98,9 +141,15 @@ main() {
 
     # --tiebreak=index is NOT optional: fzf's default tiebreak is `length`,
     # which would silently override the ordering above the moment you type.
-    picked=$(printf '%s\n' "$rows" | "$(fzf_bin)" \
-        --delimiter=$'\t' --with-nth=2 --nth=2 \
+    # NO --nth here. --with-nth=2 REPLACES the string fzf works on with field
+    # 2 alone, and --nth then indexes into that already-transformed string --
+    # so --nth=2 pointed at a field that no longer exists and matched nothing
+    # at all. Reported as "the search doesn't match anything"; regression-
+    # tested below as "typing a pane title matches that row".
+    picked=$(printf '%s\n' "$rows" | herdr_goto_paint | "$(fzf_bin)" \
+        --ansi --delimiter=$'\t' --with-nth=2 \
         --tiebreak=index --no-multi --prompt='goto> ' \
+        --color="fg:${TMARCHY_FG:-},hl:${TMARCHY_ACCENT:-},fg+:${TMARCHY_FG:-},hl+:${TMARCHY_ACCENT:-},prompt:${TMARCHY_ACCENT:-},pointer:${TMARCHY_WAIT:-},header:${TMARCHY_DIM:-}" \
         --header='enter: focus   esc: cancel') || return 0
     [ -n "$picked" ] || return 0
 
