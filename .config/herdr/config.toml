@@ -36,11 +36,41 @@ name = "tokyo-night"
 # Also carried over from the previous config (was already set there).
 auto_switch = false
 
+# tmarchy's agent-state palette, so a waiting/working/finished agent reads the
+# same colour here as on the tmux bar. Values are verbatim from
+# ~/.local/state/tmarchy/current.sh (TMARCHY_WAIT / _BUSY / _DONE / _ACCENT).
+# Only red, green, yellow, blue, accent, text and the *_bg tokens exist --
+# orange, magenta, cyan, warning, error and success are all rejected as unknown
+# keys, which herdr reports but does not fail on.
+[theme.custom]
+red    = "#f7768e"  # TMARCHY_WAIT   -- agent is blocked on a human
+yellow = "#e0af68"  # TMARCHY_BUSY   -- agent is working
+green  = "#9ece6a"  # TMARCHY_DONE   -- agent finished its turn
+accent = "#7aa2f7"  # TMARCHY_ACCENT
+
 
 # ------------------------------------------------------------------- ui
 [ui]
 # tmux: set-option -g mouse on
 mouse_capture = true
+
+# Order the sidebar's agent panel by who needs attention rather than by space.
+# This is tmarchy's wait-first ordering ("the one worth acting on" first),
+# which herdr has natively. "spaces" is the default and groups by workspace.
+agent_panel_sort = "priority"
+
+# Surface a background agent changing state -- the tmarchy-widget idea.
+# delivery also accepts "terminal" (ask the outer terminal to raise a desktop
+# notification, which is the one to try for ShellFish push) and "system".
+# "off" is herdr's default.
+[ui.toast]
+delivery = "herdr"
+
+# Sounds on agent state change in BACKGROUND workspaces. true is already
+# herdr's default; stated explicitly so it is a decision rather than an
+# accident, and so turning it off is a one-word edit.
+[ui.sound]
+enabled = true
 
 
 # ----------------------------------------------------------------- keys
@@ -58,6 +88,18 @@ split_vertical = "prefix+|"
 reload_config = "prefix+r"
 # tmux: bind s choose-tree
 workspace_picker = "prefix+s"
+# tmux: bind u run-shell -b "... tmux-goto"  -- the frecency pane/window picker.
+# herdr's built-in session navigator is the nearest thing it has, so it takes
+# the key. NOT equivalent: no frecency ordering, no previously-active row
+# pinned to row 1, no wait-first promotion. See docs/herdr/README.md.
+goto = "prefix+u"
+# tmux: bind '~' run-shell -b 'tmux-scout-next-wait' -- jump to the next agent
+# that is blocked on a human. herdr has no "next WAITING agent" action, but
+# next_agent over the priority-sorted panel above lands in much the same place.
+# Unset by default. previous_agent takes the unshifted partner key (~ is
+# shift+backtick), and backtick is tmarchy's own @scout-key.
+next_agent = "prefix+~"
+previous_agent = "prefix+backtick"
 # tmux: bind W run-shell -b 'tmux-sidebar-toggle'
 # (tmarchy's window sidebar; herdr's own sidebar is the nearest analogue)
 toggle_sidebar = "prefix+W"
