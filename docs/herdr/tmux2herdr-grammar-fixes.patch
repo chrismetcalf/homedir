@@ -1,0 +1,51 @@
+diff --git a/src/parser/grammar.pest b/src/parser/grammar.pest
+index 8b459a2..f68882b 100644
+--- a/src/parser/grammar.pest
++++ b/src/parser/grammar.pest
+@@ -9,7 +9,7 @@ comment = { "#" ~ (!NEWLINE ~ ANY)* }
+ directive = { set_hook | set_option | bind_key | unbind_key | source_file | if_shell | layout_command | run_command }
+ 
+ // set-option or set or setw or set-window: [-g|-w|-s|-p] option value
+-set_option = { ("set-option" | "set-window" | "setw" | "set") ~ flag* ~ option_name ~ value }
++set_option = { ("set-option" | "set-window" | "setw" | "set") ~ flag* ~ option_name ~ value? }
+ 
+ // bind-key or bind: [-n|-r|-T table|-c|-t] key command
+ bind_key = { ("bind-key" | "bind") ~ bind_flag* ~ key_spec ~ command_body }
+@@ -39,16 +39,18 @@ last_pane = { "last-pane" ~ command_body? }
+ // Flags are atomic to avoid whitespace interaction issues
+ flag = @{ "-" ~ ASCII_ALPHANUMERIC+ }
+ 
+-command_body = @{ (!NEWLINE ~ ANY)+ }
++command_body = @{ (brace_block | (!NEWLINE ~ ANY))+ }
++brace_block  = @{ "{" ~ (brace_block | (!"{" ~ !"}" ~ ANY))* ~ "}" }
+ 
+-key_spec = { key_mod* ~ (quoted_key | escaped_key | key_char) }
++key_spec = { key_mod* ~ (quoted_key | escaped_key | caret_key | key_char) }
++caret_key = ${ "^" ~ key_char }
+ key_mod = { "C-" | "M-" | "S-" | "A-" }
+ quoted_key = { "'" ~ (!"'" ~ ANY)* ~ "'" | "\"" ~ (!"\"" ~ ANY)* ~ "\"" }
+ escaped_key = @{ "\\" ~ key_char }
+ key_char = @{ special_key | ASCII_ALPHANUMERIC | "-" | "." | "~" | "!" | "@" | "#" | "$" | "%" | "^" | "&" | "*" | "(" | ")" | "+" | "=" | "[" | "]" | "{" | "}" | "|" | "\\" | ";" | ":" | "'" | "\"" | "," | "<" | "." | ">" | "/" | "?" | "`" | "~" }
+ special_key = { "Space" | "Enter" | "Escape" | "Tab" | "BackTab" | "Backspace" | "Delete" | "Up" | "Down" | "Left" | "Right" | "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8" | "F9" | "F10" | "F11" | "F12" }
+ 
+-option_name = @{ ("@"?) ~ ASCII_ALPHANUMERIC+ ~ ("-" ~ ASCII_ALPHANUMERIC+)* }
++option_name = @{ ("@"?) ~ (ASCII_ALPHANUMERIC | "_")+ ~ ("-" ~ (ASCII_ALPHANUMERIC | "_")+)* }
+ 
+ value = { quoted_string | variable | word }
+ 
+diff --git a/src/parser/parse.rs b/src/parser/parse.rs
+index 54ca8f3..8e002d9 100644
+--- a/src/parser/parse.rs
++++ b/src/parser/parse.rs
+@@ -292,6 +292,11 @@ impl TmuxParser {
+                     };
+                     modifiers.push(modifier);
+                 }
++                Rule::caret_key => {
++                    // tmux legacy caret notation: ^A == C-a
++                    modifiers.push(KeyModifier::Ctrl);
++                    key = inner.as_str()[1..].to_string();
++                }
+                 Rule::key_char => key = inner.as_str().to_string(),
+                 Rule::special_key => key = inner.as_str().to_string(),
+                 Rule::escaped_key => {
