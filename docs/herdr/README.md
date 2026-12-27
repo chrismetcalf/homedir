@@ -89,6 +89,42 @@ whitelists `!.claude/hooks/` precisely so hook scripts ship with the
 settings that reference them. A fresh checkout gets the skill but not the
 hook, and would need `herdr integration install claude` run by hand.
 
+## The Go To picker: press `/` to search
+
+`prefix+u` here (herdr's `goto`, moved off its default `prefix+g` onto
+tmarchy's picker key) opens the Go To picker. It does **not** start in
+search mode the way an fzf picker does — typing does nothing until you
+press `/`. From herdr's keyboard docs: "Press `/` to search names, agent
+kinds, tabs, workspaces, branches, or paths".
+
+| key | effect |
+| --- | --- |
+| `/` | start searching |
+| `b` `w` `i` `d` | filter to blocked / working / idle / done agents |
+| `a` | show all terminals again |
+| `j` `k`, or arrows | move between rows, when not typing a search |
+| Esc, `ctrl+[` | leave |
+
+`b` is the one worth remembering: one keystroke narrows the picker to
+agents blocked on a human, which with `ui.agent_panel_sort = "priority"`
+covers most of what `prefix + ~` did in tmarchy.
+
+**Do not "free up" the letters by clearing `navigate_pane_*`.** herdr
+accepts `navigate_pane_left = ""` and friends without complaint — checked
+— but it would be wrong twice: those bindings govern navigate mode, not
+this picker, and `j`/`k` are the picker's own movement keys.
+
+Two things the docs do **not** settle. The match algorithm is
+unspecified: "fuzzy" appears nowhere in reference to this picker, so it
+may be plain substring matching — do not promise fzf-style subsequence
+search. And while Left/Right are documented as permanent aliases for
+pane-left/right navigation, nothing says what pane up/down arrows do.
+
+Either way the picker is **not** `bin/tmux-goto`: no frecency ordering,
+no previously-active row pinned to row 1, so `prefix+u` then Enter is not
+alt-tab. That gap is the argument for porting the picker properly, using
+`herdr api snapshot` and `bin/lib/tmux-frecency.sh`.
+
 ## Clicking stops working — check ShellFish first, not the box
 
 Symptom on 2026-12-26: nothing in herdr's sidebar responded to taps —
