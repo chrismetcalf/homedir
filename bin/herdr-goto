@@ -154,11 +154,23 @@ main() {
     [ -n "$picked" ] || return 0
 
     pane=$(herdr_goto_key "$picked")
-    # Validate before it reaches a command line: herdr pane ids are w<N>:p<N>.
-    case "$pane" in
-        w[0-9]*:p[0-9]*) ;;
-        *) printf 'herdr-goto: refusing malformed pane id: %s\n' "$pane" >&2; return 1 ;;
-    esac
+    # Validate before it reaches a command line. Two things this gets wrong if
+    # written as the obvious glob `w[0-9]*:p[0-9]*`, and the repo shipped both:
+    #
+    #   1. herdr numbers workspaces in BASE36, so the tenth is wA, not w10.
+    #      A digit-only class refused wA..wZ outright -- here that was media,
+    #      docker, diy and vault, four live workspaces that prefix+u simply
+    #      would not open. The popup exits 1 and closes, so the refusal
+    #      message goes nowhere and the key reads as doing nothing at all.
+    #   2. A trailing `*` in a case pattern matches ANY string, payloads
+    #      included, so `w1:p1; cmd` passed a guard whose whole job was to
+    #      stop that. The anchored regex is what actually closes it.
+    #
+    # Both are covered by named checks in bin/herdr-goto-selftest.
+    if [[ ! $pane =~ ^w[0-9A-Za-z]+:p[0-9A-Za-z]+$ ]]; then
+        printf 'herdr-goto: refusing malformed pane id: %s\n' "$pane" >&2
+        return 1
+    fi
 
     frecency_record "$file" "$pane"
     "$(herdr_bin)" agent focus "$pane" >/dev/null

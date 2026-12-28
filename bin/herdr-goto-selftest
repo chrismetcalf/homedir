@@ -27,6 +27,10 @@ bad()  { FAIL=$((FAIL+1)); printf '  FAIL  %s\n' "$1"; }
 
 # ---------------------------------------------------------------- fixtures --
 # w1:p1 is focused. p2 is blocked (the attention row), p3 busy, p4 idle.
+# wA:p1 is the one that matters most here: herdr numbers workspaces in BASE36,
+# so the tenth is wA, not w10. A fixture that stopped at w4 is exactly why the
+# pane-id guard shipped accepting only w<digit> and silently refused four live
+# workspaces (media, docker, diy, vault). The range is the test.
 # p3's title carries a BEL and an ESC: a pane title is set by whatever runs in
 # the pane, so it is untrusted input.
 FIXTURE="$SANDBOX/snapshot.json"
@@ -34,7 +38,8 @@ printf '%s' '{"result":{"snapshot":{"focused_pane_id":"w1:p1","panes":[
  {"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1","agent":"claude","agent_status":"working","terminal_title_stripped":"self"},
  {"pane_id":"w2:p2","workspace_id":"w2","tab_id":"w2:t2","agent":"claude","agent_status":"blocked","terminal_title_stripped":"needs-me"},
  {"pane_id":"w3:p3","workspace_id":"w3","tab_id":"w3:t3","agent":"codex","agent_status":"working","terminal_title_stripped":"bu\u0007sy\u001b[31m"},
- {"pane_id":"w4:p4","workspace_id":"w4","tab_id":"w4:t4","agent":"claude","agent_status":"idle","terminal_title_stripped":"quiet"}]}}}' > "$FIXTURE"
+ {"pane_id":"w4:p4","workspace_id":"w4","tab_id":"w4:t4","agent":"claude","agent_status":"idle","terminal_title_stripped":"quiet"},
+ {"pane_id":"wA:p1","workspace_id":"wA","tab_id":"wA:t1","agent":"claude","agent_status":"idle","terminal_title_stripped":"media"}]}}}' > "$FIXTURE"
 
 # Stub herdr: serves the fixture, logs what it was asked to focus.
 FOCUSLOG="$SANDBOX/focus.log"
@@ -65,7 +70,7 @@ rows_of() { HERDR_GOTO_LIB=1 . "$1" >/dev/null 2>&1; herdr_goto_rows < "$FIXTURE
 # Each returns 0 when the behaviour HOLDS. Named exactly as reported.
 A1='the focused pane is absent from the rows'
 a1() { local r; r=$(rows_of "$1"); printf '%s' "$r" | grep -qv . && return 1
-       [ "$(printf '%s\n' "$r" | grep -c 'w1:p1$')" = "0" ] && [ "$(printf '%s\n' "$r" | wc -l)" = "3" ]; }
+       [ "$(printf '%s\n' "$r" | grep -c 'w1:p1$')" = "0" ] && [ "$(printf '%s\n' "$r" | wc -l)" = "4" ]; }
 
 A2='a blocked agent is reported in tmarchy vocabulary as wait'
 a2() { rows_of "$1" | awk -F'\t' '$3 == "w2:p2" { print $1 }' | grep -qx 'wait'; }
@@ -75,7 +80,7 @@ a3() { local r; r=$(rows_of "$1" | awk -F'\t' '$3 == "w3:p3" { print $2 }')
        printf '%s' "$r" | grep -q 'busy' && ! printf '%s' "$r" | LC_ALL=C grep -q '[[:cntrl:]]'; }
 
 A4='the pane id is the last tab-separated field'
-a4() { rows_of "$1" | awk -F'\t' '{ if (NF != 3 || $NF !~ /^w[0-9]+:p[0-9]+$/) exit 1 }'; }
+a4() { rows_of "$1" | awk -F'\t' '{ if (NF != 3 || $NF !~ /^w[0-9A-Za-z]+:p[0-9A-Za-z]+$/) exit 1 }'; }
 
 A5='a waiting agent sorts above a busy one'
 a5() { local o; o=$( HERDR_GOTO_LIB=1 . "$1" >/dev/null 2>&1
@@ -138,12 +143,38 @@ a12() { local before after
         after=$(herdr_goto_rows < "$FIXTURE" | herdr_goto_paint | cut -f3)
         [ -n "$before" ] && [ "$before" = "$after" ]; }
 
+A13='a workspace id past w9 reaches herdr agent focus'
+a13() { : > "$FOCUSLOG"
+        # The live bug: herdr labels its tenth workspace wA, and the guard
+        # accepted only w<digit>, so "media" was refused and the popup shut
+        # with nothing on screen. Asserts the id ARRIVES, not that it is
+        # unrefused -- an absence would pass against a script that focuses
+        # nothing at all.
+        PICK_MATCH='wA:p1' HERDR_BIN="$STUB" FZF_BIN="$FZFSTUB" bash "$1" >/dev/null 2>&1
+        grep -qx 'wA:p1' "$FOCUSLOG"; }
+
+A14='a pane id carrying a shell payload is refused'
+a14() { local out rc
+        # Widening the guard must not widen it to anything. The ORIGINAL glob
+        # w[0-9]*:p[0-9]* passed this, because a trailing * in a case pattern
+        # matches any string -- it only ever caught payloads that failed at
+        # the first character.
+        : > "$FOCUSLOG"
+        out=$( HERDR_BIN="$STUB" FZF_BIN="$SANDBOX/fzf-payload" bash "$1" 2>&1 ); rc=$?
+        [ "$rc" = "1" ] &&
+          printf '%s' "$out" | grep -q 'refusing malformed pane id' &&
+          [ ! -s "$FOCUSLOG" ]; }
+
 # An fzf that returns a row with a mangled pane id, for A7.
 { printf '#!/usr/bin/env bash\ncat >/dev/null\nprintf "wait\\tx\\t; rm -rf /\\n"\n'; } > "$SANDBOX/fzf-evil"
 chmod 755 "$SANDBOX/fzf-evil"
 
-CHECKS=(a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12)
-NAMES=("$A1" "$A2" "$A3" "$A4" "$A5" "$A6" "$A7" "$A8" "$A9" "$A10" "$A11" "$A12")
+# An fzf returning a pane id that STARTS valid and carries a payload, for A14.
+{ printf '#!/usr/bin/env bash\ncat >/dev/null\nprintf "idle\\tx\\tw1:p1; touch %s/pwned\\n"\n' "$SANDBOX"; } > "$SANDBOX/fzf-payload"
+chmod 755 "$SANDBOX/fzf-payload"
+
+CHECKS=(a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14)
+NAMES=("$A1" "$A2" "$A3" "$A4" "$A5" "$A6" "$A7" "$A8" "$A9" "$A10" "$A11" "$A12" "$A13" "$A14")
 
 printf '\n== against the real script: every check must PASS ==\n'
 for i in "${!CHECKS[@]}"; do
@@ -173,7 +204,16 @@ sabotage a3 "$A3" 's/^    s = "".join(c for c.*$/    s = s or ""/'
 sabotage a4 "$A4" 's|print("%s\\t%s\\t%s" % (state, disp, pid))|print("%s\\t%s\\t%s" % (state, pid, disp))|'
 sabotage a5 "$A5" 's/^    \[ -z "\$waiting" \] || frecency_sort "\$waiting" "\$file" herdr_goto_key$//'
 sabotage a6 "$A6" 's/printf .%s. "\${1##\*\$.\\t.}"/printf "%s" "${1%%%%\t*}"/'
-sabotage a7 "$A7" 's/        w\[0-9\]\*:p\[0-9\]\*) ;;/        *) ;;/'
+# a13: put the digit-only character class back -- the exact shipped bug.
+sabotage a13 "$A13" 's|\[0-9A-Za-z\]|[0-9]|g'
+# a14: drop the end anchor, which is what the original trailing-* glob
+# effectively did. The class stays wide, so a13 still passes under it --
+# these two sabotages are independent, not two names for one defect.
+sabotage a14 "$A14" 's|]+\$ ]]|]+ ]]|'
+# a7: invert the guard, so a malformed id sails through to herdr instead of
+# being refused -- exactly the behaviour a7 watches. (The old sabotage edited
+# the `case` block this replaced, and silently became a no-op.)
+sabotage a7 "$A7" 's|if \[\[ ! \$pane =~ |if [[ $pane =~ |'
 sabotage a8 "$A8" 's|^    "\$(herdr_bin)" agent focus "\$pane" >/dev/null$|    :|'
 sabotage a9 "$A9" 's/^    frecency_record "\$file" "\$pane"$/    :/'
 
