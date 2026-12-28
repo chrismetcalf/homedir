@@ -350,6 +350,49 @@ nothing actionable is hidden. Fixing it properly means either reading the
 already-served `counts.hidden` in the firmware or raising `MAX_AGENTS`, and
 either way a reflash.
 
+## Narrow screens: one responsive lever, and a pile of global ones
+
+This config is read by a phone as often as by the workstation, and herdr
+draws them differently. Secure ShellFish on an iPhone is roughly 40–55
+columns in portrait and 80–100 in landscape; the pane area on the big
+terminal measures 244×82.
+
+herdr's default `mobile_width_threshold = 64` splits a phone's own range
+down the middle — portrait got the single-column mobile layout, landscape
+fell back to the **desktop** layout on a screen about 25 rows tall, which
+is the worse of the two on the smaller screen. It is set to **100** here,
+which covers both orientations of a phone while leaving an iPad and the
+workstation on the desktop layout.
+
+**It is the only space lever that is responsive.** It is evaluated against
+the terminal's width, so it costs a wide client nothing. Every other one
+herdr offers is global, and trimming the big terminal to suit the small one
+is a different decision:
+
+| option | saves | global cost |
+| --- | --- | --- |
+| `pane_outer_borders = false` | 2 cols + 2 rows | no frame on the desktop either |
+| `pane_scrollbars = false` | 1 col, and keeps that column out of terminal-native selection | no interactive scrollbar |
+| `pane_gaps = false` | space between splits | splits share dividers |
+| `sidebar_max_width` (36) | sidebar width | long workspace names truncate |
+| `sidebar_collapsed_mode = "hidden"` | the collapsed rail's width | nothing while expanded |
+
+None of those are set. `hide_tab_bar_when_single_tab` is also deliberately
+unset although it reclaims a row: it hides the whole tab bar, `tab_bar_right`
+included, and almost every workspace here has exactly one tab — so the
+load/hostname/clock entries would be hidden nearly always.
+
+Two distinct failure modes when editing any of these, worth keeping straight:
+
+```
+mobile_width_threshhold = 90   -> unknown config key ui.…; ignoring key
+mobile_width_threshold = "wide" -> config parse error …; using defaults
+```
+
+A misspelled **key** is ignored and the rest of the config still loads. A bad
+**value** is a parse error, and a parse error takes the whole config down to
+herdr's defaults. `0` is accepted and means "never use the mobile layout".
+
 ## Clicking stops working — check ShellFish first, not the box
 
 Symptom on 2026-12-26: nothing in herdr's sidebar responded to taps —

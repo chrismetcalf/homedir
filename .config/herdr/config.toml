@@ -54,6 +54,28 @@ accent = "#7aa2f7"  # TMARCHY_ACCENT
 # tmux: set-option -g mouse on
 mouse_capture = true
 
+# This config is read by a phone as often as by the big terminal. Secure
+# ShellFish on an iPhone is roughly 40-55 columns in portrait and 80-100 in
+# landscape, and herdr's default threshold of 64 splits that range down the
+# middle: portrait got the single-column mobile layout, landscape dropped back
+# to the DESKTOP layout on a screen about 25 rows tall, which is the worse of
+# the two on the smaller screen.
+#
+# 100 covers both orientations of a phone while leaving an iPad (110+) and the
+# workstation (244 columns of pane area, measured) on the desktop layout.
+#
+# This is the one narrow-screen lever that is RESPONSIVE -- it is evaluated
+# against the terminal's width, so it costs a wide client nothing. Every other
+# space saver herdr offers (pane_outer_borders, pane_scrollbars, pane_gaps,
+# sidebar_max_width, sidebar_collapsed_mode) is global and would trim the big
+# terminal to suit the small one. Those are deliberately NOT set here.
+#
+# hide_tab_bar_when_single_tab is deliberately NOT set either, though it would
+# reclaim a row: it hides the whole tab bar, tab_bar_right included, and almost
+# every workspace on this host has exactly one tab -- so the load/hostname/clock
+# entries above would be hidden nearly always. The row is worth less than they are.
+mobile_width_threshold = 100
+
 # Order the sidebar's agent panel by who needs attention rather than by space.
 # This is tmarchy's wait-first ordering ("the one worth acting on" first),
 # which herdr has natively. "spaces" is the default and groups by workspace.
