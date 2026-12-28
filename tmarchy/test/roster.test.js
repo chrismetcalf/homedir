@@ -138,3 +138,89 @@ test('a provider that reports nothing still shows no age at all', () => {
   assert.strictEqual(got[0].seconds, null,
     'an absent timestamp must stay absent; "0s" would read as a measurement')
 })
+
+// ------------------------------------------------- the herdr source (2026-12-27)
+
+const hrd = (o) => Object.assign(
+  { pane: 'w1:p1', state: 'busy', since: 1000, seconds: 5, label: 'homedir',
+    detail: 'wiring herdr in' }, o)
+
+test('a waiting herdr agent reaches the roster -- the blind spot the migration reopened', () => {
+  const got = mergeRoster({
+    panes: [pane({ state: 'idle' })],
+    herdrAgents: [hrd({ state: 'wait' })],
+    providers: [prov({ state: 'idle' })],
+    windowNames: NAMES,
+  })
+  assert.deepStrictEqual(got.filter((a) => a.state === 'wait').map((a) => a.label), ['homedir'],
+    'a herdr agent in wait must appear; before this source the board served ten agents and none of the twelve herdr ones')
+})
+
+test('a herdr agent carries the detail a tmux pane agent never had', () => {
+  const [row] = mergeRoster({ herdrAgents: [hrd({ detail: '3D printer skills access' })] })
+  assert.strictEqual(row.detail, '3D printer skills access',
+    "detail was '' for every agent served before this, so the device's with-detail row was dead weight")
+})
+
+test('a herdr agent is a PANE agent, not a provider row', () => {
+  const [row] = mergeRoster({ herdrAgents: [hrd()] })
+  assert.strictEqual(row.producer, null,
+    'tagging a producer would make the device draw a herdr agent as an otto goal')
+  assert.strictEqual(row.pane, 'w1:p1', 'and the pane id must survive for `herdr agent focus`')
+})
+
+test('a provider naming a herdr pane dedupes against it', () => {
+  const got = mergeRoster({
+    herdrAgents: [hrd({ pane: 'w4:p1', state: 'busy' })],
+    providers: [prov({ pane: 'w4:p1', key: 'otto:dup', label: 'dup', state: 'wait' })],
+  })
+  assert.strictEqual(got.length, 1, 'the same pane described twice is one agent')
+  assert.strictEqual(got[0].state, 'busy', 'and the pane reading wins, as it does for scout')
+})
+
+test('herdr and tmux pane ids coexist without claiming each other', () => {
+  const got = mergeRoster({
+    panes: [pane({ pane: '%13', state: 'idle' })],
+    herdrAgents: [hrd({ pane: 'w1:p1', state: 'wait' })],
+    windowNames: NAMES,
+  })
+  assert.strictEqual(got.length, 2,
+    'a tmux pane and a herdr pane are different agents; %13 must not claim w1:p1')
+  assert.deepStrictEqual(got.map((a) => a.state), ['wait', 'idle'], 'and wait still sorts first')
+})
+
+test('a herdr agent with no measured age sorts after one with an age', () => {
+  const got = mergeRoster({
+    herdrAgents: [
+      hrd({ pane: 'w1:p1', state: 'wait', since: null, seconds: null, label: 'unknown-age' }),
+      hrd({ pane: 'w2:p1', state: 'wait', since: 5000, seconds: 50, label: 'known-age' }),
+    ],
+    now: 55000,
+  })
+  assert.deepStrictEqual(got.map((a) => a.label), ['known-age', 'unknown-age'],
+    '"we have not seen it twice yet" must never outrank a measured wait')
+})
+
+test('a null seconds from the clock is carried through, not recomputed as zero', () => {
+  const [row] = mergeRoster({ herdrAgents: [hrd({ since: null, seconds: null })] })
+  assert.strictEqual(row.seconds, null, 'the device renders null as "-"; zero would read as "just now"')
+  assert.strictEqual(row.since, null)
+})
+
+test('a control byte in a herdr label or detail is flattened before it is served', () => {
+  const [row] = mergeRoster({
+    herdrAgents: [hrd({ label: 'ho\x07me', detail: 'de\x1b[31mtail' })],
+  })
+  assert.ok(!/[\x00-\x08\x0b-\x1f]/.test(row.label), `label still carries a control byte: ${JSON.stringify(row.label)}`)
+  assert.ok(!/[\x00-\x08\x0b-\x1f]/.test(row.detail), `detail still carries a control byte: ${JSON.stringify(row.detail)}`)
+})
+
+test('liveRoster distinguishes a supplied herdr array from an absent one', () => {
+  const src = fs.readFileSync(require.resolve('../lib/roster'), 'utf8')
+  const body = src.slice(src.indexOf('function liveRoster'))
+  assert.ok(body.length > 200, 'the slice must actually cover liveRoster, or this asserts nothing')
+  assert.ok(/herdrAgents = null/.test(body),
+    'the default must be null, not []: an empty array is a caller saying "herdr has no agents", and defaulting to it would make the dashboard silently stop reading herdr')
+  assert.ok(/herdr === null/.test(body),
+    'and the null case is what triggers the one-shot sync read')
+})

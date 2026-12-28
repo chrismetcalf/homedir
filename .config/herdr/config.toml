@@ -117,7 +117,7 @@ tab_bar_right = [
 # needs a daemon tracking transitions itself. Deliberately not built yet.
 [ui.sidebar.agents]
 rows = [
-  ["state_icon", "workspace"],
+  ["state_icon", "workspace", "$since"],
   ["terminal_title_stripped"],
 ]
 

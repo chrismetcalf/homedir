@@ -739,6 +739,59 @@ assert_eq "roster() clears the per-tick scout memo inside the floor, before reco
 	"$(awk '/^function roster\(/,/^}/' "$DIR/bin/tmarchy-dashboard" |
 		grep -oE 'return cache|resetScoutStates|liveRoster' | tr '\n' ' ' | sed 's/ *$//')"
 
+# --- the herdr source and its clock (2026-12-27) ---------------------------
+#
+# lib/herdr.js is unit-tested in tmarchy/test/herdr.test.js. These are the
+# WIRING assertions: a correct clock that the service never ticks, or correct
+# rows the roster never merges, passes every unit test and ships a board that
+# is still blind. That is the bin/tmux-goto collect_rows lesson.
+
+# roster.js must actually merge the third source. Asserting the loop exists is
+# not enough -- it must also add herdr panes to `claimed`, or a provider naming
+# the same pane is served twice as two agents.
+assert_eq "mergeRoster merges herdr rows and claims their panes" "herdrAgents claimed.add" \
+	"$(awk '/for \(const r of herdrAgents\)/,/^  }/' "$DIR/lib/roster.js" |
+		grep -oE 'herdrAgents|claimed\.add' | tr '\n' ' ' | sed 's/ *$//')"
+
+# The default must be null and not []. An empty array is a caller saying "herdr
+# has no agents"; defaulting to it would make liveRoster silently stop reading
+# herdr for every one-shot caller, bin/tmarchy-widget included, with no error.
+assert_eq "liveRoster defaults herdrAgents to null, so a one-shot caller still reads herdr" "yes" \
+	"$(grep -c 'herdrAgents = null' "$DIR/lib/roster.js" >/dev/null && echo yes || echo no)"
+
+# The service must pass its OWN rows in rather than let liveRoster fetch them.
+# If this regresses, every device request forks `herdr api snapshot`.
+assert_eq "the service hands its ticker's rows to liveRoster instead of forking per request" "yes" \
+	"$(grep -q 'liveRoster({ now, herdrAgents })' "$DIR/bin/tmarchy-dashboard" && echo yes || echo no)"
+
+# The clock must advance on its own interval. Inside roster() it would only
+# advance when a device asks, so an agent blocked for an hour during a quiet
+# spell would come back reading "0s" -- the failure that looks like success.
+assert_eq "the herdr clock ticks on a timer, not on device requests" "yes" \
+	"$(grep -q 'setInterval(() => { herdrTick()' "$DIR/bin/tmarchy-dashboard" && echo yes || echo no)"
+
+# The write-back must be gated on the RENDERED string changing. Ungated, twelve
+# agents become twelve socket writes every tick.
+assert_eq "the \$since write-back fires only when the rendered label changes" "yes" \
+	"$(grep -q 'if (pushed.get(row.pane) === label) continue' "$DIR/bin/tmarchy-dashboard" && echo yes || echo no)"
+
+# A herdr server that is not running must cost this source's rows and nothing
+# else. Proven positively: the reader returns null on a socket that refuses.
+herdr_absent="$(HERDR_SOCKET_PATH=/nonexistent/herdr.sock node -e '
+  const h = require("'"$DIR"'/lib/herdr.js")
+  h.readSnapshot({ timeoutMs: 300 }).then(r => console.log(r === null ? "null" : "SOMETHING"))
+' 2>/dev/null)"
+assert_eq "a missing herdr socket reads as no rows, never as a throw" "null" "$herdr_absent"
+
+# And the roster still returns agents with herdr unreachable -- the providers
+# and tmux panes must survive the third source being down.
+herdr_down_rows="$(HERDR_BIN=/nonexistent/herdr node -e '
+  const { mergeRoster } = require("'"$DIR"'/lib/roster.js")
+  const r = mergeRoster({ providers: [{ key: "k", label: "l", state: "wait" }], herdrAgents: [] })
+  console.log(r.length)
+' 2>/dev/null)"
+assert_eq "the roster still serves providers when herdr is unreachable" "1" "$herdr_down_rows"
+
 # git check-ignore exits 0 only when the path really is ignored, so this is a
 # positive assertion about the rule and not a grep of the file's text.
 if git -C "$DIR/.." check-ignore -q tmarchy/dashboard/firmware/include/secrets.h; then

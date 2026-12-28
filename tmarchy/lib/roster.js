@@ -15,11 +15,18 @@
 // this file is the consumer, so the merge lands here once instead of a third
 // time.
 //
+// 2026-12-27 added a THIRD source, lib/herdr.js, for the migration to herdr.
+// Same shape of blind spot, one layer up: `herdr api snapshot` reported twelve
+// agents (one working, one done) while GET /agents served ten -- seven otto
+// providers and three idle tmux panes -- so every agent the human actually
+// worked in was invisible to the board built to watch them.
+//
 // mergeRoster is PURE -- it takes data, never sources -- so the suite exercises
 // every merge case with no tmux server and no real drop directory. liveRoster
 // is the thin impure gatherer that feeds it.
 const { compareAgents, flattenDetail, scoutRows, statusAge } = require('./scout')
 const { readProviders } = require('./agents')
+const { herdrRows, readSnapshotSync, loadClock } = require('./herdr')
 const { tmux } = require('./tmux')
 
 // A label is drawn on a terminal AND, now, on a device framebuffer, so a
@@ -32,7 +39,8 @@ function labelFor(row, windowNames) {
   return flattenDetail(raw) || String(row.pane || '?')
 }
 
-function mergeRoster({ panes = [], providers = [], windowNames = new Map(), now = Date.now() } = {}) {
+function mergeRoster({ panes = [], herdrAgents = [], providers = [],
+  windowNames = new Map(), now = Date.now() } = {}) {
   const out = []
   const claimed = new Set()
 
@@ -47,6 +55,36 @@ function mergeRoster({ panes = [], providers = [], windowNames = new Map(), now 
       since: r.since || null,
       seconds: r.since ? Math.max(0, Math.floor((now - r.since) / 1000)) : null,
       label: labelFor(r, windowNames),
+      detail: flattenDetail(r.detail),
+      pane: r.pane || null,
+      producer: null,
+      subagents: 0,
+    })
+  }
+
+  // herdr panes next. They are pane agents exactly as scout's are, so they join
+  // `claimed` and a provider naming the same pane still dedupes against them.
+  //
+  // The two id spaces cannot collide -- tmux panes are `%13`, herdr panes are
+  // `w1:p1` -- which is the only reason this can sit beside the scout loop
+  // without an ordering rule between them. herdr.test.js asserts that
+  // separation, because an overlap would silently drop a provider row.
+  //
+  // producer stays null: a herdr agent IS a pane agent, and tagging it would
+  // make the device draw it as a provider row. The pane id tells them apart
+  // for anything that needs to know.
+  for (const r of herdrAgents) {
+    if (r.pane) claimed.add(r.pane)
+    out.push({
+      id: `herdr:${r.pane}`,
+      state: r.state,
+      // Measured across two polls by lib/herdr.js's clock, or null when it has
+      // not seen this pane twice yet. Never invented: compareAgents sorts a
+      // null age LAST within its state group, which is the correct answer for
+      // "we do not know yet" and the wrong one for a guessed zero.
+      since: r.since || null,
+      seconds: r.seconds === null || r.seconds === undefined ? null : r.seconds,
+      label: flattenDetail(r.label),
       detail: flattenDetail(r.detail),
       pane: r.pane || null,
       producer: null,
@@ -80,7 +118,17 @@ function mergeRoster({ panes = [], providers = [], windowNames = new Map(), now 
 
 // Everything impure, in one place: scout's panes, the drop directory, and the
 // window names that turn a windowId into a label.
-function liveRoster({ now = Date.now() } = {}) {
+// `herdrAgents` distinguishes NULL from an empty array on purpose:
+//
+//   null (the default) -- nobody has fetched herdr for us, so do it here with
+//     one synchronous fork. That is the one-shot path, bin/tmarchy-widget.
+//   an array (even [])  -- a caller owns the herdr read and the clock with it.
+//     That is tmarchy-dashboard, whose ticker must advance the clock even when
+//     no device is asking, which a request-driven read cannot do.
+//
+// Collapsing the two would make the service fork per request, or the widget
+// blind. Neither failure announces itself.
+function liveRoster({ now = Date.now(), herdrAgents = null } = {}) {
   // scoutRows() returns the rows ARRAY, or null when scout's libraries will not
   // load (it resolves them from the tmux server's SCOUT_DIR, which is frozen at
   // server start). It is NOT an object with a .rows -- reading `.rows` off the
@@ -103,7 +151,18 @@ function liveRoster({ now = Date.now() } = {}) {
   let providers = []
   try { providers = readProviders({ now }) } catch { providers = [] }
 
-  const agents = mergeRoster({ panes, providers, windowNames, now })
+  // A herdr server that is not running resolves to no rows, never to a throw:
+  // on a host that never migrated this source is simply absent, and it must
+  // cost its own rows and nothing else.
+  let herdr = herdrAgents
+  if (herdr === null) {
+    try {
+      const snapshot = readSnapshotSync()
+      herdr = snapshot ? herdrRows({ snapshot, clock: loadClock(), now }) : []
+    } catch { herdr = [] }
+  }
+
+  const agents = mergeRoster({ panes, herdrAgents: herdr, providers, windowNames, now })
 
   // How long since scout WROTE its state, so a frozen status.json cannot be
   // served as a confident "all idle". Measured live at 1346s on a healthy box

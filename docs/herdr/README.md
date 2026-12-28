@@ -285,10 +285,70 @@ same way and relabels herdr's vocabulary to tmarchy's, per pane.
 been waiting" is not here.** herdr reports `state_change_seq`, a counter
 with no timestamp, so elapsed time cannot be derived from a snapshot at
 all — a feeder would have to watch transitions and keep the clock itself.
-There is also no event stream in the CLI (`herdr api` has only `snapshot`
-and `schema`, though the schema carries a `subscription_event`), so that
-feeder is a poll loop and wants the usual interval discipline. Not built;
-the sidebar is config-only for now.
+The CLI has no event stream (`herdr api` offers only `snapshot` and
+`schema`) — but **the socket does**, which the first pass of this note got
+wrong by reading the CLI surface as the whole API. `herdr api schema
+--json` lists 112 methods and events, among them `events.subscribe`,
+`events.wait` and `pane.agent_status_changed`.
+
+Built on 2026-12-27 — see "The dashboard is the clock" below.
+
+## The dashboard is the clock
+
+`tmarchy-dashboard` is the only thing that measures how long an agent has
+been in its state, and both surfaces read it: the ESP32 board gets
+`seconds`, and herdr's own sidebar gets a `$since` token pushed back.
+
+Why there and not somewhere smaller: herdr reports `state_change_seq`, a
+counter with **no timestamp**, so elapsed time cannot be derived from a
+snapshot at all — it has to be watched across two. The dashboard service
+was already the one long-lived process with a poll discipline, so it keeps
+the clock rather than a second daemon existing to do it.
+
+Three properties worth knowing, each of which is a way this goes wrong
+quietly:
+
+- **The clock ticks on its own timer, not on device requests.** The roster
+  is computed on demand behind a 2000 ms cache floor; an agent that sat
+  blocked for an hour while no device polled would come back reading `0s`.
+  `TMARCHY_DASHBOARD_HERDR_TICK` (3000 ms) is that timer.
+- **It is persisted**, to `~/.local/state/tmarchy/herdr-clock.json` (0600 —
+  umask here is 002). pm2 has bounced this service three times; without
+  persistence every age resets to a fresh lower bound on each bounce.
+- **A first sighting is a lower bound, not a measurement.** A pane seen
+  once carries `observed: false` and an age of "at least this long". Only a
+  transition watched between two ticks is exact. The alternative — `null`
+  until the state next changes — would show `-` forever for an agent that
+  has been blocked since before the service started, which is the one row
+  you most want an age on.
+
+The write-back is gated on the **rendered string** changing, not on the
+tick: `sinceLabel` rounds to minutes above a minute, so fifteen agents cost
+at most fifteen socket writes a minute rather than fifteen every three
+seconds. Both directions run over the unix socket (`session.snapshot` and
+`pane.report_metadata`), never through the binary, so the whole loop forks
+nothing. Set `TMARCHY_DASHBOARD_HERDR_FEEDBACK=0` to keep the board's ages
+while leaving herdr's sidebar alone.
+
+### What the board shows now, and the one thing still wrong
+
+Before this, `GET /agents` served ten agents — seven otto providers and
+three idle tmux panes — while `herdr api snapshot` reported twelve, one of
+them working. Every agent the human actually worked in was invisible to the
+display built to watch them. It now serves 24: fifteen herdr panes, two
+tmux panes and seven providers, and `detail` is populated for the first
+time (it was `''` for every agent previously, so the firmware's 36px
+with-detail row was dead weight).
+
+**The `+N more` footer now undercounts.** The firmware computes it as
+`nAgents - drawn`, where `nAgents` is capped at `MAX_AGENTS` (14) during
+parsing — so with 25 agents it reports "+1 more" when twelve are missing.
+That is pre-existing and was invisible until today, because the roster had
+never exceeded 14. It is cosmetic rather than dangerous: the payload is
+sorted wait-first, and all four waiting agents land inside the first 14, so
+nothing actionable is hidden. Fixing it properly means either reading the
+already-served `counts.hidden` in the firmware or raising `MAX_AGENTS`, and
+either way a reflash.
 
 ## Clicking stops working — check ShellFish first, not the box
 

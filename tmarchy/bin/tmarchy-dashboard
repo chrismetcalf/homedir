@@ -37,6 +37,7 @@ const HERE = path.dirname(fs.realpathSync(__filename))
 const { liveRoster } = require(path.join(HERE, '..', 'lib', 'roster'))
 const { payload, readPalette } = require(path.join(HERE, '..', 'lib', 'dashboard'))
 const { resetScoutStates } = require(path.join(HERE, '..', 'lib', 'scout'))
+const herdrLib = require(path.join(HERE, '..', 'lib', 'herdr'))
 
 const PORT = parseInt(process.env.TMARCHY_DASHBOARD_PORT || '8787', 10)
 const BIND = process.env.TMARCHY_DASHBOARD_BIND || '0.0.0.0'
@@ -44,6 +45,15 @@ const TOKENS = process.env.TMARCHY_DASHBOARD_TOKENS ||
   path.join(os.homedir(), '.config', 'tmarchy', 'dashboard-tokens.json')
 const MIN_INTERVAL = parseInt(process.env.TMARCHY_DASHBOARD_MIN_INTERVAL || '2000', 10)
 const WANT_DETAIL = process.env.TMARCHY_DASHBOARD_DETAIL !== '0'
+// How often the herdr clock ticks. Independent of MIN_INTERVAL on purpose: the
+// cache floor is request-driven, and a clock that only advances when a device
+// asks would restamp every agent to "just changed" after any quiet spell. One
+// socket round-trip, no fork, measured at ~100ms including connect.
+const HERDR_TICK = parseInt(process.env.TMARCHY_DASHBOARD_HERDR_TICK || '3000', 10)
+// Whether to push $since back into herdr's own sidebar. The write is gated on
+// the RENDERED string changing, so a twelve-agent roster is at most twelve
+// socket writes per minute, not twelve per tick.
+const HERDR_FEEDBACK = process.env.TMARCHY_DASHBOARD_HERDR_FEEDBACK !== '0'
 const STATE = process.env.TMARCHY_DASHBOARD_STATE ||
   path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'),
     'tmarchy', 'current.sh')
@@ -118,6 +128,53 @@ function bearer(req) {
   return m ? m[1].trim() : ''
 }
 
+// --- the herdr clock --------------------------------------------------------
+//
+// herdr reports state_change_seq, a counter with no timestamp, so time-in-state
+// cannot come out of a snapshot -- it has to be watched across two. This ticker
+// is the only thing that watches, which is why it runs on its own interval
+// rather than inside roster(): the roster is computed on demand behind a cache
+// floor, and an agent that sat blocked for an hour while no device polled would
+// otherwise come back reading "0s".
+//
+// The clock is persisted, so a pm2 bounce does not reset every age. pm2 has
+// already bounced this service twice.
+let herdrClock = herdrLib.loadClock()
+let herdrAgents = []
+let herdrOk = false
+// What was last PUSHED per pane, so the write-back fires on a change of the
+// rendered string and not on every tick.
+const pushed = new Map()
+
+async function herdrTick(now = Date.now()) {
+  const snapshot = await herdrLib.readSnapshot()
+  if (!snapshot) {
+    // A herdr server that is not running is the normal state on a host that
+    // never migrated. Keep the last known rows rather than blanking them: a
+    // momentary socket failure must not read as "every agent went away".
+    herdrOk = false
+    return
+  }
+  herdrOk = true
+  herdrClock = herdrLib.advanceClock({ clock: herdrClock, agents: snapshot.agents, now })
+  herdrAgents = herdrLib.herdrRows({ snapshot, clock: herdrClock, now })
+  herdrLib.saveClock(herdrClock)
+
+  for (const key of [...pushed.keys()]) {
+    if (!herdrClock[key]) pushed.delete(key)
+  }
+  if (!HERDR_FEEDBACK) return
+  for (const row of herdrAgents) {
+    const label = herdrLib.sinceLabel(row.seconds)
+    if (pushed.get(row.pane) === label) continue
+    pushed.set(row.pane, label)
+    // ttl is three ticks' worth of slack past the push interval, so a value
+    // expires if this service stops rather than sitting in the sidebar frozen
+    // at the age it had when the process died.
+    await herdrLib.reportSince(row.pane, label, { ttlMs: Math.max(60000, HERDR_TICK * 20) })
+  }
+}
+
 // --- the cache floor --------------------------------------------------------
 const seenDevices = new Set()
 
@@ -130,6 +187,16 @@ let cachedAt = 0
 // also the number you want when asking whether this service is the thing
 // forking on a busy box.
 let computations = 0
+// herdrTick owns the herdr read AND the clock, so roster() passes its rows in
+// rather than letting liveRoster fetch them: liveRoster's null default forks
+// `herdr api snapshot`, which is right for a one-shot CLI and wrong for a
+// service many devices poll.
+//
+// This note sits ABOVE the function on purpose. tmarchy-selftest asserts the
+// ORDER of three markers inside roster()'s body -- early return, memo reset,
+// recompute -- by extracting the function and grepping for their names, so a
+// prose mention of liveRoster inside the body is an extra match and fails a
+// check that is doing its job. Caught exactly that way on 2026-12-27.
 function roster(now) {
   if (cache && now - cachedAt < MIN_INTERVAL) return cache
   // scout's memo is per-PROCESS, and its comment says why that is right: one
@@ -148,7 +215,7 @@ function roster(now) {
   // floor exists to prevent. Below, scout is swept at most once per
   // MIN_INTERVAL no matter how many devices are polling.
   resetScoutStates()
-  cache = liveRoster({ now })
+  cache = liveRoster({ now, herdrAgents })
   cachedAt = now
   computations++
   return cache
@@ -221,5 +288,12 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, BIND, () => {
   process.stdout.write(`tmarchy-dashboard on ${BIND}:${PORT}  tokens=${TOKENS}  ` +
-    `floor=${MIN_INTERVAL}ms  detail=${WANT_DETAIL}\n`)
+    `floor=${MIN_INTERVAL}ms  detail=${WANT_DETAIL}  ` +
+    `herdr=${HERDR_TICK}ms feedback=${HERDR_FEEDBACK}\n`)
+  // Once immediately, so the first device poll after a restart already carries
+  // herdr agents, then on the interval. unref() is deliberate: the timer must
+  // never be the reason this process refuses to exit.
+  herdrTick().catch(() => {})
+  const t = setInterval(() => { herdrTick().catch(() => {}) }, HERDR_TICK)
+  if (typeof t.unref === 'function') t.unref()
 })
