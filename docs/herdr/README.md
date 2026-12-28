@@ -199,6 +199,97 @@ no previously-active row pinned to row 1, so `prefix+u` then Enter is not
 alt-tab. That gap is the argument for porting the picker properly, using
 `herdr api snapshot` and `bin/lib/tmux-frecency.sh`.
 
+## The sidebar's agent rows, and the two ways to add a column
+
+`[ui.sidebar.agents] rows` decides what each agent entry says. herdr's
+default is
+
+```toml
+rows = [["state_icon", "machine", "workspace", "tab"], ["agent"]]
+```
+
+which on this host is mostly blank space. Measured from `herdr api
+snapshot` across all twelve live agents: `tab` is `"1"` for every one of
+them, `agent` is `"claude"` for every one of them, and `machine` is a
+single-machine host. So the default spends a whole second row and part of
+the first saying nothing.
+
+What this repo sets instead:
+
+```toml
+[ui.sidebar.agents]
+rows = [
+  ["state_icon", "workspace"],
+  ["terminal_title_stripped"],
+]
+```
+
+Same two-line height, and the second row now carries the one field that
+moves. Claude Code keeps the pane title on whatever it is doing while a
+turn is live (`3D printer skills access`, `Visible herdr agents`) and lets
+it decay to the directory name when idle — so it reads as tmarchy's detail
+column, informative exactly when there is something to be informed about.
+
+State stays on the coloured dot rather than a `state_text` word: the
+sidebar auto-sizes to 36 columns at most, `working` costs eight of them,
+and `[theme.custom]` already paints that dot in tmarchy's wait/busy/done
+colours.
+
+**The token list is enforced, and a bad one costs you the whole config.**
+`rows = [["cwd"]]` is a parse error — even though `cwd` is right there in
+the API snapshot — and it reports:
+
+```
+unknown sidebar token `cwd`; custom tokens must start with `$`
+; using defaults
+```
+
+Note the last clause. A parse error does not skip the offending key, it
+falls back to **herdr's defaults for everything**, so one typo in a row
+token silently takes the `ctrl+a` prefix, the theme and every displaced
+keybinding with it. Validate with `HERDR_CONFIG_PATH=<candidate> herdr
+config check` before the live file, and reload with `herdr server
+reload-config` — `{"status":"applied","diagnostics":[]}` is the success
+shape.
+
+The built-ins are `state_icon`, `state_text`, `machine`, `workspace`,
+`tab`, `pane`, `agent`, `terminal_title` and `terminal_title_stripped`.
+Any one of them may be styled in place:
+
+```toml
+rows = [["state_icon", { token = "workspace", fg = "#7aa2f7", bold = true }]]
+```
+
+and `[ui.sidebar.agents.rows_by_agent]` gives a named agent its own rows —
+useful once something other than `claude` is running here.
+
+### A column herdr does not have: time in state
+
+Anything else is a `$name` custom token, fed from outside:
+
+```bash
+# the positional pane id comes FIRST -- `--help` prints
+# `[OPTIONS] <PANE_ID>` and is wrong; options before it are rejected
+# with a bare "unknown option: <value>", which reads like a bad flag.
+herdr pane report-metadata w1:p1 --source tmarchy \
+  --token since=3m --ttl-ms 120000
+```
+
+Verified round-tripping: the value appears as `"tokens": {"since": "3m"}`
+on the pane in `herdr api snapshot`, and `revision` bumps. `--ttl-ms`
+matters — it is what makes a stale value disappear when the feeder dies
+rather than sitting there lying. `--state-label blocked=wait` works the
+same way and relabels herdr's vocabulary to tmarchy's, per pane.
+
+**This is the one genuine gap, and it is why tmarchy's "how long has it
+been waiting" is not here.** herdr reports `state_change_seq`, a counter
+with no timestamp, so elapsed time cannot be derived from a snapshot at
+all — a feeder would have to watch transitions and keep the clock itself.
+There is also no event stream in the CLI (`herdr api` has only `snapshot`
+and `schema`, though the schema carries a `subscription_event`), so that
+feeder is a poll loop and wants the usual interval discipline. Not built;
+the sidebar is config-only for now.
+
 ## Clicking stops working — check ShellFish first, not the box
 
 Symptom on 2026-12-26: nothing in herdr's sidebar responded to taps —

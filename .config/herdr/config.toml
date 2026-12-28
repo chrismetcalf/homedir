@@ -87,6 +87,40 @@ tab_bar_right = [
   { type = "datetime" },
 ]
 
+# What each agent row in the sidebar says. herdr's default is
+#   rows = [["state_icon", "machine", "workspace", "tab"], ["agent"]]
+# which on this host spends a whole second line on the word "claude" and part
+# of the first on a tab number that is "1" for all twelve agents. Measured,
+# not guessed: `herdr api snapshot` reports tab "1" and agent "claude" for
+# every one of them, and `machine` is a single-machine host.
+#
+# So the second row carries terminal_title_stripped instead -- the one field
+# that actually moves. Claude Code keeps the pane title on what it is doing
+# ("3D printer skills access", "Visible herdr agents") while a turn is live and
+# lets it decay to the directory name when idle, so the row is tmarchy's detail
+# column: informative exactly when there is something to be informed about.
+# Same two-line height as the default, strictly more information.
+#
+# State stays on the coloured dot rather than a state_text word: the sidebar
+# auto-sizes to 36 columns at most, "working" costs eight of them, and
+# [theme.custom] above already paints that dot in tmarchy's wait/busy/done
+# colours. Add "state_text" to the first row if the word is wanted anyway.
+#
+# Built-in tokens are state_icon, state_text, machine, workspace, tab, pane,
+# agent, terminal_title and terminal_title_stripped -- and that list is
+# enforced: `rows = [["cwd"]]` is a parse error naming the token, even though
+# cwd is right there in the API snapshot. Custom $name tokens come from
+# `herdr pane report-metadata <pane> --source <id> --token NAME=VALUE`
+# (positional pane id FIRST -- the --help usage line says [OPTIONS] <PANE_ID>
+# and is wrong), which is how a time-in-state column would arrive. Not wired:
+# herdr exposes state_change_seq, a counter with no timestamp, so elapsed time
+# needs a daemon tracking transitions itself. Deliberately not built yet.
+[ui.sidebar.agents]
+rows = [
+  ["state_icon", "workspace"],
+  ["terminal_title_stripped"],
+]
+
 # Surface a background agent changing state -- the tmarchy-widget idea.
 # delivery also accepts "terminal" (ask the outer terminal to raise a desktop
 # notification, which is the one to try for ShellFish push) and "system".
