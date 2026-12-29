@@ -64,9 +64,10 @@ done
 # Steps, in DEPENDENCY order. Not alphabetical and not "most important first":
 # submodules must land before anything reads them, gitfix must link ~/bin and
 # ~/.tmux.conf before tpm or the Claude plugins can be found, and the theme sync
-# needs tmarchy/ on disk. The order is the contract; `--list` prints it so it
-# can be checked without running anything.
-STEPS="submodules gitfix cli-tools bat-cache tmux-plugins claude-plugins theme-sync per-host-files scout-hooks"
+# needs tmarchy/ on disk, and herdr-config needs ~/.config to exist, which is
+# gitfix's doing. The order is the contract; `--list` prints it so it can be
+# checked without running anything.
+STEPS="submodules gitfix cli-tools bat-cache tmux-plugins claude-plugins theme-sync herdr-config per-host-files scout-hooks"
 
 say()  { printf '  %-16s %s\n' "$1" "$2"; }
 ok()   { say "$1" "ok         $2"; }
@@ -181,6 +182,77 @@ step_theme_sync() {
     if [ "$DRY" -eq 1 ]; then plan theme-sync "tmarchy-theme sync"; return; fi
     if "$t" sync >/dev/null 2>&1; then ran theme-sync "theme state regenerated"
     else bad theme-sync "tmarchy-theme sync failed"; fi
+}
+
+step_herdr_config() {
+    # ~/.config/herdr STAYS A REAL DIRECTORY and only config.toml is linked.
+    # That is the whole shape of this step, and it is not an accident: gitfix
+    # links .config/ one entry deep, so letting it link `herdr` wholesale would
+    # put herdr's two sockets, its 300KB+ server log, session.json and
+    # session-snapshots/ inside the repo. .gitignore carries `.config/herdr/*`
+    # with a `!config.toml` exception as a second guard, so they could not be
+    # committed even then -- but they would still be sitting in the checkout.
+    #
+    # The cost is that `bin/gitfix` prints one line about it on every run
+    # (`herdr in .../.homedir/.config is also in .`). That is dircombine
+    # declining to replace a real directory with a symlink. It is this
+    # arrangement working, not a failure.
+    local src="$ROOT/.config/herdr/config.toml"
+    local dir="$HOME/.config/herdr"
+    local dst="$dir/config.toml"
+    local backup="$dir/config.toml.bak"
+
+    if [ ! -f "$src" ]; then skip herdr-config "no .config/herdr/config.toml in the checkout"; return; fi
+
+    # If the directory itself is a symlink, some host DID link it wholesale and
+    # herdr is writing its runtime into the repo. Reported rather than
+    # "repaired": undoing it means deciding what to do with whatever is already
+    # in there, which is not a provisioner's call.
+    if [ -L "$dir" ]; then
+        bad herdr-config "$dir is a SYMLINK -- herdr writes its sockets and logs into the checkout through it"
+        return
+    fi
+
+    if [ -L "$dst" ] && [ "$(readlink -f "$dst" 2>/dev/null)" = "$(readlink -f "$src")" ]; then
+        ok herdr-config "config.toml -> the checkout"; return
+    fi
+
+    # What is in the way, if anything. The three cases differ in what they can
+    # LOSE, which is the only thing that matters here.
+    local what=""
+    if [ -L "$dst" ]; then what="link"            # a wrong link holds nothing
+    elif [ -f "$dst" ]; then
+        if cmp -s "$dst" "$src"; then what="copy" # identical: nothing to lose
+        else what="other"; fi                     # the only case that can
+    fi
+
+    # herdr writes a default config.toml (69 bytes here) the first time it
+    # runs, so on a fresh host `other` is the EXPECTED case, not an exception.
+    # It is moved aside, never deleted -- and never on top of an existing
+    # backup, because that backup is the one copy of something.
+    if [ "$what" = other ] && [ -e "$backup" ]; then
+        bad herdr-config "$dst differs from the checkout and $backup already exists -- move one aside by hand"
+        return
+    fi
+
+    if [ "$DRY" -eq 1 ]; then
+        case "$what" in
+            '')     plan herdr-config "link config.toml into the checkout" ;;
+            other)  plan herdr-config "move config.toml to config.toml.bak, then link it into the checkout" ;;
+            copy)   plan herdr-config "replace an identical copy of config.toml with a link" ;;
+            link)   plan herdr-config "repoint config.toml at the checkout" ;;
+        esac
+        return
+    fi
+
+    if ! mkdir -p "$dir"; then bad herdr-config "cannot create $dir"; return; fi
+    case "$what" in
+        other) mv "$dst" "$backup" || { bad herdr-config "cannot move $dst aside"; return; } ;;
+        copy|link) rm -f "$dst" || { bad herdr-config "cannot replace $dst"; return; } ;;
+    esac
+    if ! ln -s "$src" "$dst"; then bad herdr-config "ln -s failed"; return; fi
+    if [ "$what" = other ]; then did herdr-config "linked config.toml, kept the old one as config.toml.bak"
+    else did herdr-config "linked config.toml into the checkout"; fi
 }
 
 # --- the report-only steps --------------------------------------------------

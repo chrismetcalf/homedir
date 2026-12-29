@@ -21,8 +21,22 @@ cost of two things worth knowing:
   and by running it on a scratch pair: it warns, links genuinely new
   entries as usual, and leaves the existing directory untouched. The line
   is informational, not a failure.
-- **A fresh host will not create the file symlink.** `homedir-setup` does
-  not know about it. Until it does, a new machine needs:
+- **A fresh host gets the file symlink from `homedir-setup`**, as of its
+  `herdr-config` step. It creates `~/.config/herdr` as a real directory and
+  links the single file, which is the arrangement above rather than a
+  shortcut to it. Three cases it handles, because the first run of herdr on
+  a new box produces the third:
+
+  | what is at `~/.config/herdr/config.toml` | what the step does |
+  | --- | --- |
+  | nothing, or a link elsewhere | links it into the checkout |
+  | a byte-identical copy | replaces it with the link |
+  | a **different** file — herdr's own 69-byte default | moves it to `config.toml.bak`, then links |
+
+  It never writes on top of an existing `config.toml.bak`, and it refuses
+  rather than repairing when `~/.config/herdr` is **itself** a symlink,
+  because undoing that means deciding what to do with the sockets and logs
+  already inside it. By hand the equivalent is still:
 
   ```bash
   mkdir -p ~/.config/herdr

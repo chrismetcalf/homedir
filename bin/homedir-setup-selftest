@@ -34,13 +34,13 @@ echo "homedir-setup-selftest"
 order=$("$BIN" --list 2>/dev/null | /bin/sed -n 's/^ *[0-9]*\. //p' | tr '\n' ' ')
 pos() { printf '%s' "$order" | tr ' ' '\n' | /bin/grep -nx "$1" | /bin/cut -d: -f1; }
 p_sub=$(pos submodules); p_fix=$(pos gitfix); p_tmux=$(pos tmux-plugins)
-p_cl=$(pos claude-plugins); p_theme=$(pos theme-sync)
+p_cl=$(pos claude-plugins); p_theme=$(pos theme-sync); p_herdr=$(pos herdr-config)
 if [ -n "$p_sub" ] && [ -n "$p_fix" ] && [ "$p_sub" -lt "$p_fix" ]; then
     ok "submodules run before gitfix"
 else
     fail "submodules must precede gitfix (order: $order)"
 fi
-for later in "$p_tmux:tmux-plugins" "$p_cl:claude-plugins" "$p_theme:theme-sync"; do
+for later in "$p_tmux:tmux-plugins" "$p_cl:claude-plugins" "$p_theme:theme-sync" "$p_herdr:herdr-config"; do
     n=${later%%:*}; name=${later#*:}
     if [ -n "$n" ] && [ "$p_fix" -lt "$n" ]; then
         ok "gitfix runs before $name"
@@ -153,6 +153,130 @@ JSON
         fail "a healthy settings.json was reported as absolute"
     fi
 fi
+
+# --- the herdr config link --------------------------------------------------
+
+# RUN FOR REAL, not as a plan. The thing worth asserting about this step is
+# what it does to a config.toml that is ALREADY THERE -- herdr writes its own
+# default the first time it runs, so on a fresh host that is the expected case
+# and not an exception -- and a dry run cannot show that.
+#
+# Contained by handing the script a fake ROOT (a directory holding only the
+# script and .config/herdr/config.toml, so every sibling-dependent step fails
+# or skips harmlessly and nothing reaches the network) and a fake HOME with
+# bat's theme cache pre-seeded, which is the one other step that would
+# otherwise do real work.
+hroot() { # hroot DIR SCRIPT
+    mkdir -p "$1/bin" "$1/.config/herdr"
+    cp "$2" "$1/bin/homedir-setup"; chmod 755 "$1/bin/homedir-setup"
+    printf 'prefix = "ctrl+a"\n' > "$1/.config/herdr/config.toml"
+}
+hhome() { # hhome DIR
+    mkdir -p "$1/.cache/bat" "$1/.config"
+    : > "$1/.cache/bat/themes.bin"
+}
+hrun() { # hrun ROOT HOME [args...]
+    local r="$1" h="$2"; shift 2
+    env HOME="$h" "$r/bin/homedir-setup" "$@" 2>&1
+}
+# Resolved through readlink -f on BOTH sides: $TMPDIR is a symlink on macOS,
+# so comparing the raw link text would fail there and nowhere else.
+hlinked() { # hlinked HOME ROOT
+    [ -L "$1/.config/herdr/config.toml" ] &&
+    [ "$(readlink -f "$1/.config/herdr/config.toml")" = "$(readlink -f "$2/.config/herdr/config.toml")" ]
+}
+
+H1='a fresh host gets config.toml linked into the checkout'
+h1() {
+    local d="$TMP/h1-$RANDOM"
+    hroot "$d/root" "$1"; hhome "$d/home"
+    hrun "$d/root" "$d/home" >/dev/null 2>&1
+    hlinked "$d/home" "$d/root"
+}
+
+H2='an existing different config is kept as config.toml.bak'
+h2() {
+    local d="$TMP/h2-$RANDOM"
+    hroot "$d/root" "$1"; hhome "$d/home"
+    mkdir -p "$d/home/.config/herdr"
+    # Stands in for the default herdr writes on first run.
+    printf 'prefix = "ctrl+b"\n' > "$d/home/.config/herdr/config.toml"
+    hrun "$d/root" "$d/home" >/dev/null 2>&1
+    hlinked "$d/home" "$d/root" || return 1
+    [ -f "$d/home/.config/herdr/config.toml.bak" ] || return 1
+    # The BYTES, not just the file: a backup of the wrong thing is no backup.
+    /bin/grep -qx 'prefix = "ctrl+b"' "$d/home/.config/herdr/config.toml.bak"
+}
+
+H3='a symlinked ~/.config/herdr is reported, not written through'
+h3() {
+    local d="$TMP/h3-$RANDOM" out
+    hroot "$d/root" "$1"; hhome "$d/home"
+    mkdir -p "$d/elsewhere"
+    ln -s "$d/elsewhere" "$d/home/.config/herdr"
+    out=$(hrun "$d/root" "$d/home")
+    printf '%s' "$out" | /bin/grep -q 'herdr-config .*SYMLINK' || return 1
+    # And nothing went through it -- this is the case where herdr would be
+    # writing its sockets and logs into the checkout.
+    [ ! -e "$d/elsewhere/config.toml" ]
+}
+
+H4='an existing config.toml.bak is not overwritten'
+h4() {
+    local d="$TMP/h4-$RANDOM" out
+    hroot "$d/root" "$1"; hhome "$d/home"
+    mkdir -p "$d/home/.config/herdr"
+    printf 'prefix = "ctrl+b"\n' > "$d/home/.config/herdr/config.toml"
+    printf 'KEEPME\n' > "$d/home/.config/herdr/config.toml.bak"
+    out=$(hrun "$d/root" "$d/home")
+    /bin/grep -qx 'KEEPME' "$d/home/.config/herdr/config.toml.bak" || return 1
+    printf '%s' "$out" | /bin/grep -q 'already exists'
+}
+
+H5='--dry-run plans the herdr link without creating it'
+h5() {
+    local d="$TMP/h5-$RANDOM" out
+    hroot "$d/root" "$1"; hhome "$d/home"
+    out=$(hrun "$d/root" "$d/home" --dry-run)
+    printf '%s' "$out" | /bin/grep -q 'herdr-config .*would .*link config.toml' || return 1
+    [ ! -e "$d/home/.config/herdr/config.toml" ]
+}
+
+for fn in h1 h2 h3 h4 h5; do
+    nv="H${fn#h}"
+    if ( "$fn" "$BIN" ); then ok "${!nv}"; else fail "${!nv}"; fi
+done
+
+# Each defect must be caught by its NAMED check. The helper reports a sed that
+# matched nothing as a FAILURE in its own right: this repo has shipped a
+# sabotage that silently became a no-op against a rewritten block.
+hsabotage() {
+    local fn="$1" name="$2" prog="$3"
+    local copy="$TMP/sab-$fn-$RANDOM"
+    /bin/sed "$prog" "$BIN" > "$copy"; chmod 755 "$copy"
+    if cmp -s "$copy" "$BIN"; then
+        fail "SABOTAGE WAS A NO-OP (sed matched nothing) for: $name"
+    elif ( "$fn" "$copy" ); then
+        fail "SABOTAGE NOT CAUGHT by: $name"
+    else
+        ok "sabotage caught by: $name"
+    fi
+}
+
+# H1: drop the step from STEPS. The function stays, so "every listed step has a
+# function" still passes -- a step that exists and is never called is exactly
+# the failure this check exists for.
+hsabotage h1 "$H1" 's|theme-sync herdr-config per-host-files|theme-sync per-host-files|'
+# H2: delete the old config instead of moving it aside. H1 is untouched, since
+# a fresh host has nothing there to move.
+hsabotage h2 "$H2" 's|other) mv "$dst" "$backup"|other) rm -f "$dst"|'
+# H3: drop the symlinked-directory guard, so the step links THROUGH it.
+hsabotage h3 "$H3" '/^step_herdr_config()/,/^}/ s|if \[ -L "$dir" \]; then|if false; then|'
+# H4: drop the existing-backup guard, so the mv lands on top of it.
+hsabotage h4 "$H4" 's|if \[ "$what" = other \] \&\& \[ -e "$backup" \]; then|if false; then|'
+# H5: drop the dry-run guard from THIS step only -- the address range matters,
+# every other step has the same line.
+hsabotage h5 "$H5" '/^step_herdr_config()/,/^}/ s|if \[ "$DRY" -eq 1 \]; then|if false; then|'
 
 # --- it keeps going, and says so --------------------------------------------
 
