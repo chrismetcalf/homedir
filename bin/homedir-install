@@ -15,12 +15,21 @@
 # btop and git (every package manager has them, current enough), and neovim
 # (bin/install-neovim already does it, with its own version policy).
 #
+# HERDR IS HERE FOR THE SAME REASON -- no package manager has it -- with one
+# qualifier worth knowing. herdr SELF-UPDATES via `herdr update`, so this
+# script is how a fresh host gets its FIRST copy, not the thing that keeps it
+# current. The default mode only installs what is missing, so the two do not
+# fight. `--all` is the one that can: it takes whatever GitHub calls the latest
+# release, which is the STABLE channel (v0.9.5, Oct 2026) and is BEHIND the
+# preview channel a host may have been moved to with `herdr channel set`. So
+# `--all` on such a host is a downgrade, and herdr will not undo it by itself.
+#
 # PORTABILITY: targets bash 3.2, the version macOS ships. No associative
 # arrays, no mapfile, no GNU-only flags.
 set -uo pipefail
 
 DEST="${HOMEDIR_BIN:-$HOME/.local/bin}"
-TOOLS="zoxide eza bat lazygit lazydocker yazi"
+TOOLS="zoxide eza bat lazygit lazydocker yazi herdr"
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_BAD=$'\033[31m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
@@ -65,6 +74,7 @@ repo_for() {
         lazygit)    echo jesseduffield/lazygit ;;
         lazydocker) echo jesseduffield/lazydocker ;;
         yazi)       echo sxyazi/yazi ;;
+        herdr)      echo herdrdev/herdr ;;
         *)          return 1 ;;
     esac
 }
@@ -104,6 +114,17 @@ asset_re() { # asset_re TOOL OS ARCH
         yazi:linux:arm64)         echo '^yazi-aarch64-unknown-linux-gnu\.zip$' ;;
         yazi:darwin:x86_64)       echo '^yazi-x86_64-apple-darwin\.zip$' ;;
         yazi:darwin:arm64)        echo '^yazi-aarch64-apple-darwin\.zip$' ;;
+
+        # herdr disagrees with everything above on BOTH axes and ships no
+        # archive at all: `macos` not `darwin`, `aarch64` not `arm64`, and the
+        # asset is the bare executable with no extension. The `$` anchors
+        # matter -- without them `herdr-linux-x86_64` would also match a
+        # hypothetical `herdr-linux-x86_64.zip` and the wrong branch of
+        # install_tool would open it.
+        herdr:linux:x86_64)       echo '^herdr-linux-x86_64$' ;;
+        herdr:linux:arm64)        echo '^herdr-linux-aarch64$' ;;
+        herdr:darwin:x86_64)      echo '^herdr-macos-x86_64$' ;;
+        herdr:darwin:arm64)       echo '^herdr-macos-aarch64$' ;;
         *)                        return 1 ;;
     esac
 }
@@ -120,7 +141,7 @@ binaries_for() {
 installed_version() {
     command -v "$1" >/dev/null 2>&1 || { echo ""; return; }
     case "$1" in
-        zoxide|bat)     "$1" --version 2>/dev/null | head -1 | awk '{print $2}' ;;
+        zoxide|bat|herdr) "$1" --version 2>/dev/null | head -1 | awk '{print $2}' ;;
         # eza puts its tagline on line 1 and the version on line 2 ("v0.23.5
         # [+git]"), unlike every other tool here.
         eza)            "$1" --version 2>/dev/null | sed -n '2s/^v\{0,1\}\([0-9][0-9.]*\).*/\1/p' ;;
@@ -212,7 +233,27 @@ install_tool() { # install_tool NAME
     case "$name" in
         *.zip)     need unzip; unzip -oq "$tmp/$name" -d "$tmp/x" || return 1 ;;
         *.tar.gz|*.tgz) mkdir -p "$tmp/x" && tar xzf "$tmp/$name" -C "$tmp/x" || return 1 ;;
-        *)         die "$tool: unhandled archive format: $name"; return 1 ;;
+        # ORDER MATTERS HERE. `*.*` sits after the two archive patterns and
+        # BEFORE the extensionless one, and it is the only thing stopping the
+        # branch below from swallowing a format nobody taught this script to
+        # open. A `.tar.xz` copied verbatim into ~/.local/bin would be an
+        # executable that is not a program, and nothing would say so until
+        # someone ran it.
+        *.*)       die "$tool: unhandled archive format: $name"; return 1 ;;
+        # No extension at all: the asset IS the binary. herdr ships one bare
+        # file per platform rather than a tarball. Staged into $tmp/x under the
+        # name the loop below searches for, and made executable HERE -- not
+        # later -- because `curl -o` writes it 0644 (0664 under this repo's
+        # umask 002) and that loop filters on -perm -u+x. Without the chmod the
+        # binary downloads fine and is then reported as not found inside.
+        *)
+            bare=$(binaries_for "$tool")
+            case "$bare" in
+                *" "*) die "$tool: a bare asset cannot carry several binaries ($bare)"; return 1 ;;
+            esac
+            mkdir -p "$tmp/x" || return 1
+            cp "$tmp/$name" "$tmp/x/$bare" || return 1
+            chmod 755 "$tmp/x/$bare" || return 1 ;;
     esac
 
     # Find each binary by name anywhere in the extracted tree. Upstreams differ

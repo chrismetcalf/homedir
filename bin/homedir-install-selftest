@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+# homedir-install-selftest -- every assertion here is sabotage-proved.
+#
+# Two halves, and both matter. Each check runs against the REAL script (it must
+# pass) and against a copy with one specific defect sewn in (the NAMED check
+# must fail). This repo has shipped assertions that could not fail and
+# sabotages that a crash satisfied, so a sabotage that merely errors is not
+# evidence -- each one below changes the behaviour its check is looking at.
+#
+# NOTHING HERE TOUCHES THE NETWORK OR ~/.local/bin. `curl` and `uname` are
+# shimmed onto PATH per check, and $DEST is a fresh scratch dir every run, so
+# the installer's whole fetch-verify-extract-install path is exercised against
+# fixtures. That is the point: the extraction step is shared by every tool, and
+# a wrong branch there installs a plausible-looking file that is not a program.
+
+set -uo pipefail
+
+REPO_BIN=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+BIN="$REPO_BIN/homedir-install"
+SANDBOX=$(mktemp -d "${TMPDIR:-/tmp}/homedir-install-selftest.XXXXXX")
+
+# Sandboxed ONCE, at the top, and exported -- never per call site. HOME is
+# overridden as a belt-and-braces second line: $DEST falls back to
+# $HOME/.local/bin, so a check that forgot HOMEDIR_BIN would otherwise write
+# into the real one. tmarchy-theme-selftest carried one of two sandbox
+# variables at three of five call sites and rewrote the live file that way.
+export HOME="$SANDBOX/home"
+mkdir -p "$HOME"
+
+cleanup() { [ -n "${SANDBOX:-}" ] && [ -d "$SANDBOX" ] && chmod -R u+w "$SANDBOX" 2>/dev/null; rm -rf "$SANDBOX"; }
+trap cleanup EXIT
+
+PASS=0; FAIL=0
+ok()  { PASS=$((PASS+1)); printf '  ok    %s\n' "$1"; }
+bad() { FAIL=$((FAIL+1)); printf '  FAIL  %s\n' "$1"; }
+
+# ---------------------------------------------------------------- fixtures --
+
+# A shim dir per check, holding only what that check wants faked. Built fresh
+# so a stub left over from one check cannot satisfy another.
+make_shims() { # make_shims DIR  -- writes curl + uname shims
+    local d="$1"
+    mkdir -p "$d"
+
+    # Fake curl. Serves $FAKE_JSON for the GitHub API and $FAKE_ASSET for a
+    # download. The argument walk has to know that `--max-time` TAKES A VALUE,
+    # or the number is read as the URL and every request falls through to the
+    # download branch.
+    { printf '%s\n' '#!/bin/sh'
+      printf '%s\n' 'out=""; url=""'
+      printf '%s\n' 'while [ $# -gt 0 ]; do'
+      printf '%s\n' '  case "$1" in'
+      printf '%s\n' '    -o) out="$2"; shift 2 ;;'
+      printf '%s\n' '    --max-time) shift 2 ;;'
+      printf '%s\n' '    -*) shift ;;'
+      printf '%s\n' '    *) url="$1"; shift ;;'
+      printf '%s\n' '  esac'
+      printf '%s\n' 'done'
+      printf '%s\n' 'case "$url" in *api.github.com/*) cat "$FAKE_JSON"; exit 0 ;; esac'
+      printf '%s\n' '[ -n "$out" ] && { cp "$FAKE_ASSET" "$out"; exit 0; }'
+      printf '%s\n' 'exit 22'
+    } > "$d/curl"
+
+    # Fake uname, so the four platform mappings can be checked from one host.
+    { printf '%s\n' '#!/bin/sh'
+      printf '%s\n' 'case "${1:-}" in'
+      printf '%s\n' '  -s) printf "%s\n" "${FAKE_OS:-Linux}" ;;'
+      printf '%s\n' '  -m) printf "%s\n" "${FAKE_ARCH:-x86_64}" ;;'
+      printf '%s\n' '  *) exec /usr/bin/uname "$@" ;;'
+      printf '%s\n' 'esac'
+    } > "$d/uname"
+
+    chmod 755 "$d/curl" "$d/uname"
+}
+
+# A release fixture: one asset, named as the argument says.
+release_json() { # release_json FILE ASSET_NAME
+    printf '{"tag_name":"v9.9.9","assets":[{"name":"%s","browser_download_url":"https://example.invalid/%s"}]}\n' \
+        "$2" "$2" > "$1"
+}
+
+# The payload a bare-binary upstream serves: a real, runnable program, so that
+# "it landed" and "it landed executable" are separable claims.
+BAREASSET="$SANDBOX/bare-herdr"
+printf '%s\n' '#!/bin/sh' 'echo "herdr 9.9.9"' > "$BAREASSET"
+# DELIBERATELY not executable: `curl -o` writes 0644 (0664 under this repo's
+# umask 002), and reproducing that is the whole point of the chmod this suite
+# is watching for.
+chmod 644 "$BAREASSET"
+
+# A tarball upstream, for the regression half: the extensionless branch must
+# not have cost the archive branches anything.
+TARASSET="$SANDBOX/zoxide.tar.gz"
+mkdir -p "$SANDBOX/tarsrc"
+printf '%s\n' '#!/bin/sh' 'echo "zoxide 9.9.9"' > "$SANDBOX/tarsrc/zoxide"
+chmod 755 "$SANDBOX/tarsrc/zoxide"
+tar czf "$TARASSET" -C "$SANDBOX/tarsrc" zoxide
+
+# ------------------------------------------------------------------ checks --
+# Each takes the script under test as $1, so the same function body runs
+# against the real script and against a sabotaged copy.
+
+# PATH with NO ~/.local/bin on it. That matters for C1: list_tools prints
+# "installed <v>" whenever the binary resolves, REGARDLESS of whether the
+# platform has an asset -- so with the real herdr on PATH the check would pass
+# under its own sabotage. Excluding it is what makes the assertion mean
+# anything.
+barepath() { printf '%s:/usr/bin:/bin' "$1"; }
+
+C1='every herdr platform resolves to a release asset'
+c1() {
+    local d="$SANDBOX/c1-$RANDOM"; make_shims "$d"
+    local p; p=$(barepath "$d")
+    local plat os arch out
+    for plat in Linux:x86_64 Linux:aarch64 Darwin:x86_64 Darwin:arm64; do
+        os=${plat%%:*}; arch=${plat#*:}
+        out=$(env PATH="$p" HOMEDIR_BIN="$d/dest" FAKE_OS="$os" FAKE_ARCH="$arch" \
+                  NO_COLOR=1 "$1" --list 2>&1)
+        # The herdr row must exist AND must not say the platform has no build.
+        printf '%s' "$out" | grep -qE '^  herdr +not installed$' || return 1
+    done
+    return 0
+}
+
+C2='a bare asset installs as an executable binary'
+c2() {
+    local d="$SANDBOX/c2-$RANDOM"; make_shims "$d"
+    local dest="$d/dest"; mkdir -p "$dest"
+    release_json "$d/release.json" "herdr-linux-x86_64"
+    env PATH="$(barepath "$d")" HOMEDIR_BIN="$dest" FAKE_OS=Linux FAKE_ARCH=x86_64 \
+        NO_COLOR=1 FAKE_JSON="$d/release.json" FAKE_ASSET="$BAREASSET" \
+        "$1" herdr >/dev/null 2>&1 || return 1
+    [ -f "$dest/herdr" ] || return 1
+    [ -x "$dest/herdr" ] || return 1
+    cmp -s "$dest/herdr" "$BAREASSET" || return 1
+    # Positive, not merely "a file exists": it must actually run.
+    [ "$("$dest/herdr" --version 2>/dev/null)" = "herdr 9.9.9" ] || return 1
+    return 0
+}
+
+C3='a tar.gz asset still extracts to its binary'
+c3() {
+    local d="$SANDBOX/c3-$RANDOM"; make_shims "$d"
+    local dest="$d/dest"; mkdir -p "$dest"
+    release_json "$d/release.json" "zoxide-x86_64-unknown-linux-musl.tar.gz"
+    env PATH="$(barepath "$d")" HOMEDIR_BIN="$dest" FAKE_OS=Linux FAKE_ARCH=x86_64 \
+        NO_COLOR=1 FAKE_JSON="$d/release.json" FAKE_ASSET="$TARASSET" \
+        "$1" zoxide >/dev/null 2>&1 || return 1
+    [ -x "$dest/zoxide" ] || return 1
+    [ "$("$dest/zoxide" --version 2>/dev/null)" = "zoxide 9.9.9" ] || return 1
+    return 0
+}
+
+# THE TWO LAYERS, and why they need separate checks. A format the extraction
+# step cannot open is stopped twice: first by the asset regex, which on every
+# tool in this script is anchored on the extension, and only then by the `*.*`
+# branch in install_tool. C4 is the first layer. C6 is the second, and it has
+# to disable the first to reach it -- which is the honest way to test a guard
+# that another guard currently makes unreachable.
+C4='a dotted lookalike is not selected as the herdr asset'
+c4() {
+    local d="$SANDBOX/c4-$RANDOM"; make_shims "$d"
+    local dest="$d/dest"; mkdir -p "$dest"
+    # herdr's assets have no extension, so `^herdr-linux-x86_64$` must refuse
+    # `herdr-linux-x86_64.tar.xz` outright. Without the trailing anchor this
+    # name matches, and the only thing left between it and ~/.local/bin is the
+    # branch C6 covers.
+    release_json "$d/release.json" "herdr-linux-x86_64.tar.xz"
+    local out rc
+    out=$(env PATH="$(barepath "$d")" HOMEDIR_BIN="$dest" FAKE_OS=Linux FAKE_ARCH=x86_64 \
+              NO_COLOR=1 FAKE_JSON="$d/release.json" FAKE_ASSET="$BAREASSET" \
+              "$1" herdr 2>&1); rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    # The MESSAGE is the assertion: "no asset matching" means the regex
+    # refused it. "unhandled archive format" would mean it was selected and
+    # stopped later, which is a different script.
+    printf '%s' "$out" | grep -q 'no asset matching' || return 1
+    [ ! -e "$dest/herdr" ] || return 1
+    return 0
+}
+
+C6='an unknown format never reaches the binary, even when the regex admits it'
+c6() {
+    local d="$SANDBOX/c6-$RANDOM"; make_shims "$d"
+    local dest="$d/dest"; mkdir -p "$dest"
+    # Drop the trailing anchor from herdr's linux regex -- i.e. switch off the
+    # layer C4 asserts -- and check that install_tool still refuses the file
+    # rather than copying it into $DEST as an "executable" that is not a
+    # program. Composes with this check's own sabotage: that one removes the
+    # `*.*` branch from the script, and the loosening is applied on top.
+    local loose="$d/loose"
+    sed "s|herdr-linux-x86_64\\\$'|herdr-linux-x86_64'|" "$1" > "$loose"
+    chmod 755 "$loose"
+    # The loosening must actually have applied, or this check proves nothing.
+    cmp -s "$loose" "$1" && return 1
+    release_json "$d/release.json" "herdr-linux-x86_64.tar.xz"
+    local out rc
+    out=$(env PATH="$(barepath "$d")" HOMEDIR_BIN="$dest" FAKE_OS=Linux FAKE_ARCH=x86_64 \
+              NO_COLOR=1 FAKE_JSON="$d/release.json" FAKE_ASSET="$BAREASSET" \
+              "$loose" herdr 2>&1); rc=$?
+    [ "$rc" -ne 0 ] || return 1
+    printf '%s' "$out" | grep -q 'unhandled archive format' || return 1
+    [ ! -e "$dest/herdr" ] || return 1
+    return 0
+}
+
+C5='--list reports herdr'"'"'s version rather than ?'
+c5() {
+    local d="$SANDBOX/c5-$RANDOM"; make_shims "$d"
+    # A herdr on PATH that answers --version the way the real one does.
+    printf '%s\n' '#!/bin/sh' '[ "${1:-}" = "--version" ] && { echo "herdr 9.9.9"; exit 0; }' 'exit 0' \
+        > "$d/herdr"
+    chmod 755 "$d/herdr"
+    local out
+    out=$(env PATH="$(barepath "$d")" HOMEDIR_BIN="$d/dest" FAKE_OS=Linux FAKE_ARCH=x86_64 \
+              NO_COLOR=1 "$1" --list 2>&1)
+    printf '%s' "$out" | grep -qE '^  herdr +installed 9\.9\.9$' || return 1
+    return 0
+}
+
+CHECKS="c1 c2 c3 c4 c5 c6"
+NAMES="C1 C2 C3 C4 C5 C6"
+
+echo "homedir-install-selftest"
+printf '\n== against the real script ==\n'
+for fn in $CHECKS; do
+    nv="C${fn#c}"; name="${!nv}"
+    if ( "$fn" "$BIN" ); then ok "$name"; else bad "$name"; fi
+done
+
+# ---------------------------------------------------------------- sabotage --
+
+sabotage() {
+    # NOT one `local` statement: under `set -u` bash marks every name in a
+    # `local` local-and-unset BEFORE evaluating any initializer, so a later
+    # initializer referencing an earlier name in the SAME statement dies with
+    # "fn: unbound variable".
+    local fn="$1" name="$2" prog="$3"
+    local copy="$SANDBOX/sab-$fn-$RANDOM"
+    sed "$prog" "$BIN" > "$copy"; chmod 755 "$copy"
+    if ! cmp -s "$copy" "$BIN"; then
+        if ( "$fn" "$copy" ); then bad "SABOTAGE NOT CAUGHT by: $name"
+        else ok "sabotage caught by: $name"; fi
+    else bad "SABOTAGE WAS A NO-OP (sed matched nothing) for: $name"; fi
+}
+
+printf '\n== sabotage: each defect must be caught by its NAMED check ==\n'
+
+# C1, twice over, because the row has two independent ways to go missing: the
+# platform table and the tool list. Dropping the Apple Silicon mapping is the
+# realistic one -- this repo's second host is a Mac.
+sabotage c1 "$C1" 's|^        herdr:darwin:arm64).*$||'
+sabotage c1 "$C1" 's|^TOOLS="zoxide eza bat lazygit lazydocker yazi herdr"$|TOOLS="zoxide eza bat lazygit lazydocker yazi"|'
+
+# C2: widen `*.*` to `*`, which makes it match everything and leaves the
+# extensionless branch after it unreachable -- the state the script was in
+# before herdr, where a bare binary was refused as an unhandled format. A
+# tarball still matches its own branch first, so C3 passes under this.
+sabotage c2 "$C2" 's|^        \*\.\*)       die|        *)       die|'
+
+# C3: narrow the tar branch to `.tgz` only, so a `.tar.gz` falls through to the
+# `*.*` refusal. This is exactly what getting the new branch ORDER wrong would
+# do to every existing tool, and it leaves C2 untouched.
+sabotage c3 "$C3" 's|\*\.tar\.gz\|\*\.tgz)|*.tgz)|'
+
+# C4: drop the trailing anchor from herdr's linux regex, so the `.tar.xz`
+# lookalike IS selected. The run still fails -- the next layer catches it --
+# which is exactly why C4 asserts on WHICH message came back and not merely on
+# a non-zero exit.
+sabotage c4 "$C4" "s|herdr-linux-x86_64\\\$'|herdr-linux-x86_64'|"
+
+# C6: delete the `*.*` refusal outright, so an unknown format drops into the
+# bare-binary branch and is installed verbatim. C2, C3 and C4 all still pass --
+# this sabotage is visible only to the check that asks about the second layer.
+sabotage c6 "$C6" 's|^        \*\.\*)       die.*$||'
+
+# C5: take herdr back out of the version probe, so it falls to the `?` default.
+# Nothing else moves -- installing still works, the row just stops saying which
+# version is on the host.
+sabotage c5 "$C5" 's|^        zoxide\|bat\|herdr) |        zoxide\|bat) |'
+
+printf '\n%d ok, %d FAIL\n' "$PASS" "$FAIL"
+exit $((FAIL > 0))

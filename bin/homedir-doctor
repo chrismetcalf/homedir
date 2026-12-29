@@ -197,7 +197,7 @@ check_tools() {
     # Absent optional tools are a warn, never a FAIL: every .zsh/rc fragment is
     # guarded on the binary existing, so the shell is correct without them --
     # just plainer. The point of listing them is that nothing else tells you.
-    for t in zoxide eza lazygit lazydocker yazi btop rg nvim; do
+    for t in zoxide eza lazygit lazydocker yazi herdr btop rg nvim; do
         if have "$t"; then ok "$t"; else warn "$t is not installed" "homedir-install $t"; fi
     done
     # Debian, Ubuntu and WSL-Ubuntu call it batcat; bacula-console-qt had the
