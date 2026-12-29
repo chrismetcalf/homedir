@@ -117,7 +117,7 @@ step_cli_tools() {
     # --list reports installed vs available; anything it marks missing is what a
     # bare invocation would fetch. Counting first is what makes this quiet when
     # there is nothing to do.
-    missing=$("$ROOT/bin/homedir-install" --list 2>/dev/null | grep -ci 'missing' || true)
+    missing=$("$ROOT/bin/homedir-install" --list 2>/dev/null | grep -ci 'not installed' || true)
     if [ "${missing:-0}" -eq 0 ]; then ok cli-tools "nothing missing"; return; fi
     if [ "$DRY" -eq 1 ]; then plan cli-tools "install $missing tool(s)"; return; fi
     if "$ROOT/bin/homedir-install" >/dev/null 2>&1; then did cli-tools "installed $missing"
@@ -210,6 +210,20 @@ step_herdr_config() {
     # in there, which is not a provisioner's call.
     if [ -L "$dir" ]; then
         bad herdr-config "$dir is a SYMLINK -- herdr writes its sockets and logs into the checkout through it"
+        return
+    fi
+
+    # The same failure one level up: ~/.config ITSELF a symlink into the repo
+    # (an old host predating gitfix keeping it real). Then $dst and $src are
+    # the same file, `cmp` calls it an identical copy, and the rm + ln below
+    # deletes the versioned config and leaves a link pointing at itself --
+    # which is what this step did on its first run on such a host. Compare the
+    # physical directories, so any ancestor link is caught, not just $dir.
+    local real_dir src_dir
+    real_dir=$(cd -P "$dir" 2>/dev/null && pwd)
+    src_dir=$(cd -P "$(dirname "$src")" && pwd)
+    if [ -n "$real_dir" ] && [ "$real_dir" = "$src_dir" ]; then
+        bad herdr-config "$dir resolves INTO the checkout (is ~/.config a symlink?) -- herdr would write its runtime there; not linking config.toml onto itself"
         return
     fi
 

@@ -205,7 +205,7 @@ h2() {
     hlinked "$d/home" "$d/root" || return 1
     [ -f "$d/home/.config/herdr/config.toml.bak" ] || return 1
     # The BYTES, not just the file: a backup of the wrong thing is no backup.
-    /bin/grep -qx 'prefix = "ctrl+b"' "$d/home/.config/herdr/config.toml.bak"
+    grep -qx 'prefix = "ctrl+b"' "$d/home/.config/herdr/config.toml.bak"
 }
 
 H3='a symlinked ~/.config/herdr is reported, not written through'
@@ -215,7 +215,7 @@ h3() {
     mkdir -p "$d/elsewhere"
     ln -s "$d/elsewhere" "$d/home/.config/herdr"
     out=$(hrun "$d/root" "$d/home")
-    printf '%s' "$out" | /bin/grep -q 'herdr-config .*SYMLINK' || return 1
+    printf '%s' "$out" | grep -q 'herdr-config .*SYMLINK' || return 1
     # And nothing went through it -- this is the case where herdr would be
     # writing its sockets and logs into the checkout.
     [ ! -e "$d/elsewhere/config.toml" ]
@@ -229,8 +229,8 @@ h4() {
     printf 'prefix = "ctrl+b"\n' > "$d/home/.config/herdr/config.toml"
     printf 'KEEPME\n' > "$d/home/.config/herdr/config.toml.bak"
     out=$(hrun "$d/root" "$d/home")
-    /bin/grep -qx 'KEEPME' "$d/home/.config/herdr/config.toml.bak" || return 1
-    printf '%s' "$out" | /bin/grep -q 'already exists'
+    grep -qx 'KEEPME' "$d/home/.config/herdr/config.toml.bak" || return 1
+    printf '%s' "$out" | grep -q 'already exists'
 }
 
 H5='--dry-run plans the herdr link without creating it'
@@ -238,11 +238,25 @@ h5() {
     local d="$TMP/h5-$RANDOM" out
     hroot "$d/root" "$1"; hhome "$d/home"
     out=$(hrun "$d/root" "$d/home" --dry-run)
-    printf '%s' "$out" | /bin/grep -q 'herdr-config .*would .*link config.toml' || return 1
+    printf '%s' "$out" | grep -q 'herdr-config .*would .*link config.toml' || return 1
     [ ! -e "$d/home/.config/herdr/config.toml" ]
 }
 
-for fn in h1 h2 h3 h4 h5; do
+H6='a ~/.config symlinked into the checkout does not delete the versioned config'
+h6() {
+    local d="$TMP/h6-$RANDOM" out
+    hroot "$d/root" "$1"; hhome "$d/home"
+    # An old host whose ~/.config IS the repo's .config: $dst and $src are then
+    # one file, and the step once rm'd it and linked it to itself.
+    rmdir "$d/home/.config"
+    ln -s "$d/root/.config" "$d/home/.config"
+    out=$(hrun "$d/root" "$d/home")
+    printf '%s' "$out" | grep -q 'herdr-config .*resolves INTO the checkout' || return 1
+    [ ! -L "$d/root/.config/herdr/config.toml" ] &&
+    grep -qx 'prefix = "ctrl+a"' "$d/root/.config/herdr/config.toml"
+}
+
+for fn in h1 h2 h3 h4 h5 h6; do
     nv="H${fn#h}"
     if ( "$fn" "$BIN" ); then ok "${!nv}"; else fail "${!nv}"; fi
 done
@@ -253,7 +267,7 @@ done
 hsabotage() {
     local fn="$1" name="$2" prog="$3"
     local copy="$TMP/sab-$fn-$RANDOM"
-    /bin/sed "$prog" "$BIN" > "$copy"; chmod 755 "$copy"
+    sed "$prog" "$BIN" > "$copy"; chmod 755 "$copy"
     if cmp -s "$copy" "$BIN"; then
         fail "SABOTAGE WAS A NO-OP (sed matched nothing) for: $name"
     elif ( "$fn" "$copy" ); then
@@ -277,6 +291,9 @@ hsabotage h4 "$H4" 's|if \[ "$what" = other \] \&\& \[ -e "$backup" \]; then|if 
 # H5: drop the dry-run guard from THIS step only -- the address range matters,
 # every other step has the same line.
 hsabotage h5 "$H5" '/^step_herdr_config()/,/^}/ s|if \[ "$DRY" -eq 1 \]; then|if false; then|'
+# H6: drop the resolves-into-the-checkout guard, so the identical-copy path
+# deletes the repo's own file.
+hsabotage h6 "$H6" 's|if \[ -n "$real_dir" \] \&\& \[ "$real_dir" = "$src_dir" \]; then|if false; then|'
 
 # --- it keeps going, and says so --------------------------------------------
 
