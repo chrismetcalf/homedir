@@ -22,7 +22,12 @@ export GREP_COLOR='1;35'
 # current value too, so this cleans up whatever the parent handed us as well as
 # everything the fragments below are about to add.
 typeset -U path
-export PATH=$HOME/bin:$PATH
+# ~/.local/bin is where homedir-install puts every tool it fetches (herdr,
+# zoxide, eza, bat, lazygit, yazi) and where Claude Code installs itself, so
+# the repo has to put it on PATH rather than trusting each host's
+# .zshrc.local to. A Mac without it ran none of them -- herdr installed fine
+# and was then "command not found" in every new tab.
+export PATH=$HOME/bin:$HOME/.local/bin:$PATH
 
 # For recordstream
 export PERLLIB=$HOME/bin/record-stream/libs:$PERLLIB
